@@ -64,10 +64,20 @@ async def _default_upstream_stream_caller(
 
     try:
         import httpx
+    except ImportError:
+        httpx = None
 
+    if httpx is not None:
         client = httpx.AsyncClient(timeout=timeout_seconds)
-        req = client.build_request("POST", upstream_url, json=payload, headers=forward_headers)
-        resp = await client.send(req, stream=True)
+        try:
+            req = client.build_request("POST", upstream_url, json=payload, headers=forward_headers)
+            resp = await client.send(req, stream=True)
+        except BaseException:
+            try:
+                await client.aclose()
+            except BaseException:
+                pass
+            raise
 
         async def _iter_httpx() -> AsyncIterator[bytes]:
             try:
@@ -78,12 +88,18 @@ async def _default_upstream_stream_caller(
                 await client.aclose()
 
         return resp.status_code, _iter_httpx()
-    except ImportError:
-        import aiohttp
+    import aiohttp
 
-        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-        session = aiohttp.ClientSession(timeout=timeout)
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+    session = aiohttp.ClientSession(timeout=timeout)
+    try:
         resp = await session.post(upstream_url, json=payload, headers=forward_headers)
+    except BaseException:
+        try:
+            await session.close()
+        except BaseException:
+            pass
+        raise
 
         async def _iter_aiohttp() -> AsyncIterator[bytes]:
             try:
@@ -99,10 +115,23 @@ async def _default_upstream_stream_caller(
 @dataclass
 class _PreparedProxyRequest:
     request_id: str
+    actor_id: Optional[str]
     upstream_payload: dict[str, Any]
     raw_system_prompt: str
     canary_token: Optional[str]
     session_tainted: bool
+
+
+def _extract_actor_id(body: dict[str, Any], headers: dict[str, str]) -> Optional[str]:
+    lower_headers = {k.lower(): v for k, v in headers.items()}
+    for h in ("x-user-id", "x-forwarded-for", "x-real-ip"):
+        val = lower_headers.get(h)
+        if val:
+            return val.split(",")[0].strip()[:128]
+    user_val = body.get("user")
+    if isinstance(user_val, str) and user_val.strip():
+        return user_val.strip()[:128]
+    return None
 
 
 class ProxyEngine:
@@ -163,9 +192,10 @@ class ProxyEngine:
         )
 
     def _prepare_request(
-        self, body: dict[str, Any]
+        self, body: dict[str, Any], headers: Optional[dict[str, str]] = None
     ) -> tuple[Optional[_PreparedProxyRequest], Optional[tuple[int, dict[str, Any]]]]:
         request_id = self.pipeline.new_request_id()
+        actor_id = _extract_actor_id(body, headers or {})
         raw_messages = body.get("messages")
         if not isinstance(raw_messages, list) or not raw_messages:
             return None, (
@@ -194,7 +224,9 @@ class ProxyEngine:
             )
 
         # 1. Input Firewall
-        in_res = self.pipeline.check_messages(parsed_messages, request_id=request_id)
+        in_res = self.pipeline.check_messages(
+            parsed_messages, request_id=request_id, actor_id=actor_id
+        )
         if in_res.is_blocked:
             return None, self._block_response(
                 request_id=request_id,
@@ -216,6 +248,7 @@ class ProxyEngine:
                     str(chunk.get("content", "")),
                     source=str(chunk.get("source", "external_document")),
                     request_id=request_id,
+                    actor_id=actor_id,
                 )
                 if ctx_res.metadata.get("session_tainted"):
                     session_tainted = True
@@ -269,6 +302,7 @@ class ProxyEngine:
         return (
             _PreparedProxyRequest(
                 request_id=request_id,
+                actor_id=actor_id,
                 upstream_payload=upstream_payload,
                 raw_system_prompt=raw_system_prompt,
                 canary_token=canary_token,
@@ -312,6 +346,7 @@ class ProxyEngine:
                 ),
                 session_tainted=prepared.session_tainted,
                 request_id=prepared.request_id,
+                actor_id=prepared.actor_id,
             )
             if tc_res.is_blocked:
                 return self._block_response(
@@ -329,7 +364,7 @@ class ProxyEngine:
         headers: Optional[dict[str, str]] = None,
     ) -> tuple[int, dict[str, Any]]:
         req_headers = headers or {}
-        prepared, err = self._prepare_request(body)
+        prepared, err = self._prepare_request(body, req_headers)
         if err is not None or prepared is None:
             return err  # type: ignore[return-value]
 
@@ -367,6 +402,7 @@ class ProxyEngine:
                     system_prompt=prepared.raw_system_prompt,
                     canary_token=prepared.canary_token,
                     request_id=prepared.request_id,
+                    actor_id=prepared.actor_id,
                 )
                 if out_res.is_blocked:
                     return self._block_response(
@@ -399,7 +435,7 @@ class ProxyEngine:
         leakage of canary tokens, secrets, or PII).
         """
         req_headers = headers or {}
-        prepared, err = self._prepare_request(body)
+        prepared, err = self._prepare_request(body, req_headers)
         if err is not None or prepared is None:
             assert err is not None
             return err[0], None, err[1]
@@ -466,37 +502,69 @@ class ProxyEngine:
         # Reassemble OpenAI SSE delta chunks by choice index
         meta: dict[str, Any] = {"id": f"chatcmpl-{prepared.request_id}", "object": "chat.completion.chunk"}
         content_parts: dict[int, list[str]] = {}
+        refusal_parts: dict[int, list[str]] = {}
         tool_calls_acc: dict[int, dict[int, dict[str, Any]]] = {}
         finish_reasons: dict[int, Optional[str]] = {}
+        seen_choices: set[int] = set()
+        usage: Optional[dict[str, Any]] = None
 
+        event_data: list[str] = []
+        event_payloads: list[str] = []
         for line in raw_text.splitlines():
-            stripped = line.strip()
-            if not stripped.startswith("data:"):
+            if not line:
+                if event_data:
+                    event_payloads.append("\n".join(event_data))
+                    event_data = []
                 continue
-            data_str = stripped[5:].strip()
-            if not data_str or data_str == "[DONE]":
+            if line.startswith("data:"):
+                data_value = line[5:]
+                event_data.append(data_value[1:] if data_value.startswith(" ") else data_value)
+        if event_data:
+            event_payloads.append("\n".join(event_data))
+
+        for data_str in event_payloads:
+            if not data_str.strip() or data_str.strip() == "[DONE]":
                 continue
             try:
                 evt = json.loads(data_str)
             except json.JSONDecodeError:
                 continue
 
+            if evt.get("error"):
+                upstream_error = evt["error"]
+                if isinstance(upstream_error, dict):
+                    error_body = dict(upstream_error)
+                    error_body.setdefault("type", "upstream_error")
+                    error_body.setdefault("request_id", prepared.request_id)
+                else:
+                    error_body = {
+                        "type": "upstream_error",
+                        "message": str(upstream_error),
+                        "request_id": prepared.request_id,
+                    }
+                return 502, None, {"error": error_body}
+
             for key in ("id", "model", "created"):
                 if key in evt:
                     meta[key] = evt[key]
+            if isinstance(evt.get("usage"), dict):
+                usage = evt["usage"]
 
             for ch in evt.get("choices") or []:
                 c_idx = int(ch.get("index", 0))
+                seen_choices.add(c_idx)
                 if ch.get("finish_reason") is not None:
                     finish_reasons[c_idx] = ch["finish_reason"]
                 delta = ch.get("delta") or {}
                 if isinstance(delta.get("content"), str):
                     content_parts.setdefault(c_idx, []).append(delta["content"])
+                if isinstance(delta.get("refusal"), str):
+                    refusal_parts.setdefault(c_idx, []).append(delta["refusal"])
                 for tc_delta in delta.get("tool_calls") or []:
                     tc_idx = int(tc_delta.get("index", 0))
                     entry = tool_calls_acc.setdefault(c_idx, {}).setdefault(
                         tc_idx,
-                        {"id": tc_delta.get("id"), "type": "function", "function": {"name": "", "arguments": ""}},
+                        {"index": tc_idx, "id": tc_delta.get("id"), "type": "function", "function": {"name": "", "arguments": ""}},
                     )
                     if tc_delta.get("id"):
                         entry["id"] = tc_delta["id"]
@@ -506,8 +574,22 @@ class ProxyEngine:
                     if fn.get("arguments"):
                         entry["function"]["arguments"] += str(fn["arguments"])
 
-        # Validate accumulated tool calls and content across all choices
-        all_indices = sorted(set(content_parts) | set(tool_calls_acc) | set(finish_reasons) | {0})
+        unfinished_choices = seen_choices - finish_reasons.keys()
+        if unfinished_choices:
+            return (
+                502,
+                None,
+                {
+                    "error": {
+                        "type": "upstream_error",
+                        "message": "Upstream stream ended before all choices completed",
+                        "request_id": prepared.request_id,
+                    }
+                },
+            )
+
+        # Validate accumulated tool calls and output across all choices
+        all_indices = sorted(seen_choices or ({0} if usage is None else set()))
         sse_lines: list[str] = []
 
         for c_idx in all_indices:
@@ -518,12 +600,15 @@ class ProxyEngine:
 
             assembled = "".join(content_parts.get(c_idx, []))
             final_content = assembled
+            assembled_refusal = "".join(refusal_parts.get(c_idx, []))
+            final_refusal = assembled_refusal
             if assembled:
                 out_res = self.pipeline.check_output(
                     assembled,
                     system_prompt=prepared.raw_system_prompt,
                     canary_token=prepared.canary_token,
                     request_id=prepared.request_id,
+                    actor_id=prepared.actor_id,
                 )
                 if out_res.is_blocked:
                     block_status, block_body = self._block_response(
@@ -536,10 +621,31 @@ class ProxyEngine:
                     return block_status, None, block_body
                 if out_res.decision == Decision.REDACT and out_res.sanitized_text is not None:
                     final_content = out_res.sanitized_text
+            if assembled_refusal:
+                refusal_res = self.pipeline.check_output(
+                    assembled_refusal,
+                    system_prompt=prepared.raw_system_prompt,
+                    canary_token=prepared.canary_token,
+                    request_id=prepared.request_id,
+                    actor_id=prepared.actor_id,
+                )
+                if refusal_res.is_blocked:
+                    block_status, block_body = self._block_response(
+                        request_id=prepared.request_id,
+                        stage="output_guard",
+                        reason=refusal_res.blocked_reason or "Streamed refusal blocked due to data leak policy",
+                        risk_score=refusal_res.risk_score,
+                        categories=[f.category for f in refusal_res.findings],
+                    )
+                    return block_status, None, block_body
+                if refusal_res.decision == Decision.REDACT and refusal_res.sanitized_text is not None:
+                    final_refusal = refusal_res.sanitized_text
 
             delta_obj: dict[str, Any] = {"role": "assistant"}
             if final_content:
                 delta_obj["content"] = final_content
+            if final_refusal:
+                delta_obj["refusal"] = final_refusal
             if tcs:
                 delta_obj["tool_calls"] = tcs
 
@@ -549,17 +655,29 @@ class ProxyEngine:
                     {
                         "index": c_idx,
                         "delta": delta_obj,
-                        "finish_reason": finish_reasons.get(c_idx, "stop"),
+                        "finish_reason": finish_reasons[c_idx],
                     }
                 ],
             }
             sse_lines.append(f"data: {json.dumps(chunk_evt)}\n\n")
 
+        stream_options = body.get("stream_options")
+        if (
+            isinstance(stream_options, dict)
+            and stream_options.get("include_usage")
+            and usage is not None
+        ):
+            usage_evt = {**meta, "choices": [], "usage": usage}
+            sse_lines.append(f"data: {json.dumps(usage_evt)}\n\n")
+
         sse_lines.append("data: [DONE]\n\n")
         return 200, "".join(sse_lines).encode("utf-8"), None
 
-    async def handle_guard_input(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    async def handle_guard_input(
+        self, body: dict[str, Any], headers: Optional[dict[str, str]] = None
+    ) -> tuple[int, dict[str, Any]]:
         request_id = self.pipeline.new_request_id()
+        actor_id = _extract_actor_id(body, headers or {})
         if "messages" in body:
             try:
                 msgs = [ChatMessage.model_validate(m) for m in body["messages"]]
@@ -571,9 +689,11 @@ class ProxyEngine:
                         "request_id": request_id,
                     }
                 }
-            res = self.pipeline.check_messages(msgs, request_id=request_id)
+            res = self.pipeline.check_messages(msgs, request_id=request_id, actor_id=actor_id)
         else:
-            res = self.pipeline.check_input_text(str(body.get("text", "")), request_id=request_id)
+            res = self.pipeline.check_input_text(
+                str(body.get("text", "")), request_id=request_id, actor_id=actor_id
+            )
         status = 403 if res.is_blocked else 200
         return status, {"request_id": request_id, **res.model_dump()}
 

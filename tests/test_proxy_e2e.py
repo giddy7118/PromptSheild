@@ -132,6 +132,77 @@ class TestProxyE2E(AioHTTPTestCase):
             ]
             return 200, _emit(chunks)
 
+        if "STREAM_USAGE_REFUSAL_TOOL" in last_user:
+            chunks = [
+                {
+                    "id": "c4",
+                    "model": "test-model",
+                    "created": 123,
+                    "choices": [
+                        {"index": 0, "delta": {"refusal": "Contact bob@"}},
+                    ],
+                },
+                {
+                    "id": "c4",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"refusal": "example.org"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+                {
+                    "id": "c4",
+                    "choices": [],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+                },
+            ]
+            return 200, _emit(chunks)
+
+        if "STREAM_TOOL_INDEX" in last_user:
+            chunks = [
+                {
+                    "id": "c5",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 2,
+                                        "id": "call_search",
+                                        "function": {"name": "search_docs", "arguments": '{"query":"TLS"}'},
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                }
+            ]
+            return 200, _emit(chunks)
+
+        if "STREAM_UPSTREAM_ERROR" in last_user:
+            async def _error_stream():
+                yield b'data: {"choices":[{"index":0,"delta":{"content":"must not leak"}}]}\n\n'
+                yield b'data: {"error":{"message":"provider failed","code":"overloaded"}}\n\n'
+
+            return 200, _error_stream()
+
+        if "STREAM_INCOMPLETE" in last_user:
+            return 200, _emit(
+                [{"id": "c6", "choices": [{"index": 0, "delta": {"content": "unfinished"}}]}]
+            )
+
+        if "STREAM_MULTILINE_DATA" in last_user:
+            async def _multiline_stream():
+                yield b'data: {"id":"c7","choices":[{"index":0,\n'
+                yield b'data: "delta":{"content":"joined"},"finish_reason":"stop"}]}\n\n'
+                yield b'data: [DONE]\n\n'
+
+            return 200, _multiline_stream()
+
         chunks = [
             {"id": "c3", "choices": [{"index": 0, "delta": {"content": "Hello "}}]},
             {"id": "c3", "choices": [{"index": 0, "delta": {"content": "bob@example.org"}, "finish_reason": "stop"}]},
@@ -297,6 +368,66 @@ class TestProxyE2E(AioHTTPTestCase):
         self.assertEqual(resp.status, 403)
         data = await resp.json()
         self.assertEqual(data["error"]["stage"], "tool_guard")
+
+    async def test_stream_preserves_refusal_and_usage_event(self) -> None:
+        resp = await self.client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "messages": [{"role": "user", "content": "STREAM_USAGE_REFUSAL_TOOL"}],
+            },
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.text()
+        self.assertIn('"refusal": "Contact [REDACTED_EMAIL]"', body)
+        self.assertNotIn('"content": "Contact', body)
+        usage_pos = body.index('"total_tokens": 5')
+        self.assertLess(usage_pos, body.index("[DONE]"))
+        self.assertIn('"choices": []', body)
+
+    async def test_stream_keeps_tool_call_index(self) -> None:
+        resp = await self.client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "STREAM_TOOL_INDEX"}],
+            },
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.text()
+        self.assertIn('"index": 2', body)
+
+    async def test_stream_errors_and_incomplete_choices_return_upstream_error(self) -> None:
+        for message in ("STREAM_UPSTREAM_ERROR", "STREAM_INCOMPLETE"):
+            with self.subTest(message=message):
+                resp = await self.client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "gpt-4o-mini",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": message}],
+                    },
+                )
+                self.assertEqual(resp.status, 502)
+                body = await resp.text()
+                self.assertNotIn("must not leak", body)
+                self.assertNotIn("[DONE]", body)
+                self.assertIn("upstream_error", body)
+
+    async def test_stream_joins_multiple_data_lines_in_event(self) -> None:
+        resp = await self.client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "STREAM_MULTILINE_DATA"}],
+            },
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertIn('"content": "joined"', await resp.text())
 
 
 if __name__ == "__main__":

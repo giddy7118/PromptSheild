@@ -90,6 +90,8 @@ class InputPolicy(BaseModel):
     max_decode_depth: int = 2
     block_on_hidden_unicode: bool = True
     block_delimiter_smuggling: bool = True
+    enable_semantic_detector: bool = True
+    semantic_threshold: float = Field(default=0.68, ge=0.0, le=1.0)
 
 
 class IndirectPolicy(BaseModel):
@@ -107,9 +109,11 @@ class ToolPolicy(BaseModel):
 
     enabled: bool = True
     default_deny: bool = True
+    strict_arg_allowlist: bool = True
     block_sensitive_when_tainted: bool = True
     resolve_dns_for_ssrf: bool = True
     fail_closed_on_dns_error: bool = False
+    allowed_url_ports: list[int] = Field(default_factory=lambda: [80, 443])
     allowed_url_domains: list[str] = Field(default_factory=list)
     blocked_url_domains: list[str] = Field(
         default_factory=lambda: ["localhost", "metadata.google.internal"]
@@ -131,11 +135,22 @@ class OutputPolicy(BaseModel):
     allowed_image_domains: list[str] = Field(default_factory=list)
 
 
+class BehaviorPolicy(BaseModel):
+    """Policy governing user/actor anomaly tracking and strike-based blocking."""
+
+    enabled: bool = True
+    max_strikes: int = Field(default=5, ge=1)
+    window_seconds: int = Field(default=300, ge=10)
+    cooldown_seconds: int = Field(default=300, ge=10)
+
+
 class SecurityPolicy(BaseModel):
     """Top-level PromptShield security policy configuration."""
 
+    policy_version: str = "1.0.0"
     fail_closed: bool = True
     input_firewall: InputPolicy = Field(default_factory=InputPolicy)
     indirect_guard: IndirectPolicy = Field(default_factory=IndirectPolicy)
     tool_guard: ToolPolicy = Field(default_factory=ToolPolicy)
     output_guard: OutputPolicy = Field(default_factory=OutputPolicy)
+    behavior: BehaviorPolicy = Field(default_factory=BehaviorPolicy)

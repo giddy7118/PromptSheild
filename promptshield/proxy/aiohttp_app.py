@@ -40,6 +40,9 @@ def create_aiohttp_app(
     async def health(_request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "service": "promptshield"})
 
+    async def metrics(_request: web.Request) -> web.Response:
+        return web.json_response(pipeline.get_metrics())
+
     async def chat_completions(request: web.Request) -> web.StreamResponse:
         body = await _read_json(request)
         if body is None:
@@ -69,7 +72,7 @@ def create_aiohttp_app(
                 {"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
                 status=400,
             )
-        status, payload = await engine.handle_guard_input(body)
+        status, payload = await engine.handle_guard_input(body, dict(request.headers))
         return web.json_response(payload, status=status)
 
     async def guard_output(request: web.Request) -> web.Response:
@@ -93,6 +96,7 @@ def create_aiohttp_app(
         return web.json_response(payload, status=status)
 
     app.router.add_get("/health", health)
+    app.router.add_get("/metrics", metrics)
     app.router.add_post("/v1/chat/completions", chat_completions)
     app.router.add_post("/v1/guard/input", guard_input)
     app.router.add_post("/v1/guard/output", guard_output)

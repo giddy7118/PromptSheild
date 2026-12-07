@@ -48,6 +48,10 @@ def create_fastapi_app(
     async def health() -> dict[str, str]:
         return {"status": "ok", "service": "promptshield"}
 
+    @app.get("/metrics")
+    async def metrics() -> dict[str, Any]:
+        return pipeline.get_metrics()
+
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
         body = await _read_json(request)
@@ -79,7 +83,7 @@ def create_fastapi_app(
                 status_code=400,
                 content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
             )
-        status, payload = await engine.handle_guard_input(body)
+        status, payload = await engine.handle_guard_input(body, dict(request.headers))
         return JSONResponse(status_code=status, content=payload)
 
     @app.post("/v1/guard/output")

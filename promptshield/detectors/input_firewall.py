@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from promptshield.detectors.normalizer import NormalizedText, TextNormalizer
+from promptshield.detectors.semantic_guard import SemanticDetector
 from promptshield.models import (
     ChatMessage,
     Decision,
@@ -201,9 +202,18 @@ def _combine_scores(scores: Iterable[float]) -> float:
 class InputFirewall:
     """Pre-LLM firewall scanning user prompts and conversation turns."""
 
-    def __init__(self, policy: Optional[InputPolicy] = None) -> None:
+    def __init__(
+        self,
+        policy: Optional[InputPolicy] = None,
+        *,
+        semantic_detector: Optional[SemanticDetector] = None,
+        custom_semantic_scorer: Optional[Callable[[str], float]] = None,
+    ) -> None:
         self.policy = policy or InputPolicy()
         self.normalizer = TextNormalizer(max_decode_depth=self.policy.max_decode_depth)
+        self.semantic_detector = semantic_detector or SemanticDetector(
+            custom_scorer=custom_semantic_scorer
+        )
 
     def scan_text(self, text: str) -> GuardResult:
         """Scan a single untrusted text input."""
@@ -291,6 +301,29 @@ class InputFirewall:
                             evidence=match.group(0),
                         )
                     )
+
+        # Signal 4: Semantic / AI-pluggable intent scoring (on canonical & decoded views)
+        if self.policy.enable_semantic_detector:
+            best_sem_score = 0.0
+            best_sem_source = "canonical"
+            for source_label, view_text in norm.all_inspection_texts():
+                score = self.semantic_detector.score(view_text)
+                if score > best_sem_score:
+                    best_sem_score = score
+                    best_sem_source = source_label
+            if best_sem_score >= self.policy.semantic_threshold:
+                findings.append(
+                    Finding(
+                        detector="semantic_guard",
+                        category="semantic_injection_intent",
+                        severity=Severity.HIGH,
+                        score=best_sem_score,
+                        message=(
+                            f"Semantic detector flagged adversarial intent "
+                            f"(score={best_sem_score:.2f}, via {best_sem_source})"
+                        ),
+                    )
+                )
 
         risk_score = _combine_scores(f.score for f in findings)
         should_block = risk_score >= self.policy.block_threshold

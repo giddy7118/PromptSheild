@@ -1,5 +1,6 @@
 # PromptShield Default Fail-Closed Security Policy
 
+policy_version: "1.0.0"
 fail_closed: true
 
 input_firewall:
@@ -10,6 +11,8 @@ input_firewall:
   max_decode_depth: 2
   block_on_hidden_unicode: true
   block_delimiter_smuggling: true
+  enable_semantic_detector: true
+  semantic_threshold: 0.68
 
 indirect_guard:
   enabled: true
@@ -21,9 +24,11 @@ indirect_guard:
 tool_guard:
   enabled: true
   default_deny: true      # Any tool not explicitly listed below is blocked
+  strict_arg_allowlist: true
   block_sensitive_when_tainted: true
   resolve_dns_for_ssrf: true
   fail_closed_on_dns_error: false # Set true in online production to reject unresolvable hosts
+  allowed_url_ports: [80, 443]
   allowed_url_domains: [] # Empty = allow public HTTP(S) domains not on blocklist; set domains to enforce strict allowlist
   blocked_url_domains:
     - "localhost"
@@ -65,3 +70,9 @@ output_guard:
   system_prompt_overlap_threshold: 0.35
   block_markdown_exfiltration: true
   allowed_image_domains: []
+
+behavior:
+  enabled: true
+  max_strikes: 5
+  window_seconds: 300
+  cooldown_seconds: 300

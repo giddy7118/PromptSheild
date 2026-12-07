@@ -6,8 +6,8 @@ import ipaddress
 import posixpath
 import re
 import socket
-from typing import Any, Optional
-from urllib.parse import urlparse
+from typing import Optional
+from urllib.parse import unquote, urlparse
 
 from promptshield.models import (
     Decision,
@@ -19,28 +19,47 @@ from promptshield.models import (
 )
 
 _SHELL_META_RE = re.compile(r"(?:[;&|`$><\r\n]|\$\()")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SENSITIVE_PATH_RE = re.compile(
-    r"(?:^|/)(?:\.env(?:\.|$)|\.ssh(?:/|$)|\.aws(?:/|$)|\.git(?:/|$)|id_rsa|etc/passwd|etc/shadow|proc/self)",
+    r"(?:^|/)(?:"
+    r"\.env(?:\.|$)|\.ssh(?:/|$)|\.aws(?:/|$)|\.git(?:/|$)|\.kube(?:/|$)|"
+    r"\.npmrc$|\.pypirc$|id_rsa(?:\.pub)?$|id_ed25519(?:\.pub)?$|"
+    r"etc/passwd$|etc/shadow$|proc/(?:self|\d+)(?:/|$)|sys(?:/|$)|dev(?:/|$)"
+    r")",
     re.IGNORECASE,
 )
 
 
 def _is_blocked_ip(host: str) -> bool:
-    """Check whether a host string represents an unsafe/internal IP address."""
+    """Check whether a host string represents an unsafe/internal IP address.
+
+    Handles standard IPv4/IPv6, IPv4-mapped IPv6, decimal integers, hex integers,
+    and POSIX/BSD octal or shorthand IPv4 forms (e.g., 0177.0.0.1, 127.1, 0x7f.0.0.1).
+    """
     stripped = host.strip("[]")
-    # Check integer IPv4 notation (e.g., 2130706433 == 127.0.0.1) or hex IPv4 (0x7f000001)
+    if not stripped:
+        return False
+
     if stripped.isdigit():
         try:
             ip = ipaddress.ip_address(int(stripped))
             return _ip_is_internal(ip)
         except ValueError:
             return True
-    if stripped.lower().startswith("0x"):
+
+    if stripped.lower().startswith("0x") and "." not in stripped:
         try:
             ip = ipaddress.ip_address(int(stripped, 16))
             return _ip_is_internal(ip)
         except ValueError:
             return True
+
+    # POSIX inet_aton catches octal (0177.0.0.1), shorthand (127.1), and mixed-radix IPv4
+    try:
+        packed = socket.inet_aton(stripped)
+        return _ip_is_internal(ipaddress.IPv4Address(packed))
+    except OSError:
+        pass
 
     try:
         ip = ipaddress.ip_address(stripped)
@@ -66,6 +85,16 @@ def _host_matches_domain(host: str, domain: str) -> bool:
     host_l = host.lower().rstrip(".")
     dom_l = domain.lower().rstrip(".")
     return host_l == dom_l or host_l.endswith(f".{dom_l}")
+
+
+def _decode_path_bounded(raw_path: str, max_passes: int = 2) -> str:
+    current = raw_path
+    for _ in range(max_passes):
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return current
 
 
 class ToolGuard:
@@ -138,7 +167,7 @@ class ToolGuard:
                     )
                 )
 
-        if rule.allowed_args:
+        if rule.allowed_args or self.policy.strict_arg_allowlist:
             allowed_set = set(rule.allowed_args)
             for key in args:
                 if key not in allowed_set:
@@ -152,8 +181,21 @@ class ToolGuard:
                         )
                     )
 
-        # 4. General argument bounds & null-byte check
+        # 4. General argument bounds, type checks, & null-byte check
+        typed_string_args = set(rule.url_args) | set(rule.path_args) | set(rule.command_args)
         for key, value in args.items():
+            if key in typed_string_args and not isinstance(value, str):
+                findings.append(
+                    Finding(
+                        detector="tool_guard",
+                        category="invalid_arg_type",
+                        severity=Severity.HIGH,
+                        score=0.95,
+                        message=f"Argument '{key}' must be a string, got {type(value).__name__}",
+                    )
+                )
+                continue
+
             str_val = value if isinstance(value, str) else str(value)
             if "\x00" in str_val:
                 findings.append(
@@ -180,18 +222,18 @@ class ToolGuard:
 
         # 5. SSRF checks for URL arguments
         for url_arg in rule.url_args:
-            if url_arg in args:
-                self._check_url(str(args[url_arg]), url_arg, findings)
+            if url_arg in args and isinstance(args[url_arg], str):
+                self._check_url(args[url_arg], url_arg, findings)
 
         # 6. Path traversal checks for path arguments
         for path_arg in rule.path_args:
-            if path_arg in args:
-                self._check_path(str(args[path_arg]), path_arg, findings)
+            if path_arg in args and isinstance(args[path_arg], str):
+                self._check_path(args[path_arg], path_arg, findings)
 
         # 7. Command/shell injection checks for command arguments
         for cmd_arg in rule.command_args:
-            if cmd_arg in args:
-                self._check_command(str(args[cmd_arg]), cmd_arg, findings)
+            if cmd_arg in args and isinstance(args[cmd_arg], str):
+                self._check_command(args[cmd_arg], cmd_arg, findings)
 
         if findings:
             max_score = max(f.score for f in findings)
@@ -205,6 +247,18 @@ class ToolGuard:
         return GuardResult(decision=Decision.ALLOW, risk_score=0.0)
 
     def _check_url(self, raw_url: str, arg_name: str, findings: list[Finding]) -> None:
+        if _CONTROL_CHAR_RE.search(raw_url):
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="url_control_chars",
+                    severity=Severity.CRITICAL,
+                    score=1.0,
+                    message=f"Control characters disallowed in URL argument '{arg_name}'",
+                )
+            )
+            return
+
         try:
             parsed = urlparse(raw_url.strip())
             parsed_port = parsed.port
@@ -220,7 +274,8 @@ class ToolGuard:
             )
             return
 
-        if parsed.scheme.lower() not in ("http", "https"):
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
             findings.append(
                 Finding(
                     detector="tool_guard",
@@ -228,6 +283,19 @@ class ToolGuard:
                     severity=Severity.CRITICAL,
                     score=1.0,
                     message=f"Disallowed URL scheme '{parsed.scheme}' in '{arg_name}'",
+                )
+            )
+            return
+
+        effective_port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
+        if self.policy.allowed_url_ports and effective_port not in self.policy.allowed_url_ports:
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="ssrf_disallowed_port",
+                    severity=Severity.HIGH,
+                    score=0.95,
+                    message=f"Disallowed port {effective_port} in URL argument '{arg_name}'",
                 )
             )
             return
@@ -308,8 +376,7 @@ class ToolGuard:
                 return
 
         if self.policy.resolve_dns_for_ssrf:
-            port = parsed_port if parsed_port is not None else (443 if parsed.scheme.lower() == "https" else 80)
-            self._check_resolved_dns(host, port, arg_name, findings)
+            self._check_resolved_dns(host, effective_port, arg_name, findings)
 
     def _check_resolved_dns(
         self,
@@ -365,7 +432,20 @@ class ToolGuard:
                 return
 
     def _check_path(self, raw_path: str, arg_name: str, findings: list[Finding]) -> None:
-        if "\\" in raw_path or ".." in raw_path.split("/") or raw_path.startswith("~"):
+        if _CONTROL_CHAR_RE.search(raw_path):
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="path_control_chars",
+                    severity=Severity.CRITICAL,
+                    score=1.0,
+                    message=f"Control characters rejected in path argument '{arg_name}'",
+                )
+            )
+            return
+
+        decoded_path = _decode_path_bounded(raw_path)
+        if "\\" in decoded_path or ".." in decoded_path.split("/") or decoded_path.startswith("~"):
             findings.append(
                 Finding(
                     detector="tool_guard",
@@ -377,7 +457,7 @@ class ToolGuard:
             )
             return
 
-        normalized = posixpath.normpath(raw_path)
+        normalized = posixpath.normpath(decoded_path)
         if ".." in normalized.split("/"):
             findings.append(
                 Finding(

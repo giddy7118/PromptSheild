@@ -137,6 +137,7 @@ class TestIndirectAndToolGuard(unittest.TestCase):
             default_deny=True,
             resolve_dns_for_ssrf=True,
             fail_closed_on_dns_error=True,
+            allowed_url_ports=[80, 443, 8443],
             tools={
                 "fetch_webpage": ToolRule(
                     allowed_args=["url"],
