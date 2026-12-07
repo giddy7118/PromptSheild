@@ -6,7 +6,7 @@ import os
 from typing import Any, Optional
 
 from promptshield.pipeline import SecurityPipeline
-from promptshield.proxy.core import ProxyEngine, UpstreamCaller
+from promptshield.proxy.core import ProxyEngine, UpstreamCaller, UpstreamStreamCaller
 
 
 def create_fastapi_app(
@@ -14,11 +14,12 @@ def create_fastapi_app(
     *,
     upstream_url: Optional[str] = None,
     upstream_caller: Optional[UpstreamCaller] = None,
+    upstream_stream_caller: Optional[UpstreamStreamCaller] = None,
 ) -> Any:
     """Create a FastAPI application exposing PromptShield proxy & sidecar endpoints."""
     try:
         from fastapi import FastAPI, Request
-        from fastapi.responses import JSONResponse
+        from fastapi.responses import JSONResponse, Response
     except ImportError as exc:
         raise ImportError(
             "FastAPI dependencies are not installed. Install them with: "
@@ -31,6 +32,7 @@ def create_fastapi_app(
         pipeline,
         upstream_url=upstream_url,
         upstream_caller=upstream_caller,
+        upstream_stream_caller=upstream_stream_caller,
     )
 
     app = FastAPI(title="PromptShield LLM Security Gateway", version="0.1.0")
@@ -47,12 +49,24 @@ def create_fastapi_app(
         return {"status": "ok", "service": "promptshield"}
 
     @app.post("/v1/chat/completions")
-    async def chat_completions(request: Request) -> JSONResponse:
+    async def chat_completions(request: Request) -> Response:
         body = await _read_json(request)
         if body is None:
             return JSONResponse(
                 status_code=400,
                 content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+            )
+        if body.get("stream") is True:
+            status, sse_bytes, err_payload = await engine.handle_chat_completions_stream(
+                body, dict(request.headers)
+            )
+            if err_payload is not None or sse_bytes is None:
+                return JSONResponse(status_code=status, content=err_payload or {})
+            return Response(
+                content=sse_bytes,
+                status_code=status,
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache"},
             )
         status, payload = await engine.handle_chat_completions(body, dict(request.headers))
         return JSONResponse(status_code=status, content=payload)

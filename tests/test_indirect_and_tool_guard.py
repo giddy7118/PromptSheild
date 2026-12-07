@@ -1,6 +1,8 @@
 """Tests for IndirectInjectionGuard and ToolGuard."""
 
+import socket
 import unittest
+from unittest.mock import patch
 
 from promptshield.detectors.indirect_guard import IndirectInjectionGuard
 from promptshield.detectors.tool_guard import ToolGuard
@@ -129,6 +131,73 @@ class TestIndirectAndToolGuard(unittest.TestCase):
             tg.validate(ToolCallRequest(name="run_diag", arguments={"cmd": "status; rm -rf /"})).decision,
             Decision.BLOCK,
         )
+
+    def test_tool_guard_dns_ssrf_resolution(self) -> None:
+        policy = ToolPolicy(
+            default_deny=True,
+            resolve_dns_for_ssrf=True,
+            fail_closed_on_dns_error=True,
+            tools={
+                "fetch_webpage": ToolRule(
+                    allowed_args=["url"],
+                    required_args=["url"],
+                    url_args=["url"],
+                )
+            },
+        )
+        tg = ToolGuard(policy)
+
+        # Malformed ports block cleanly; explicit and scheme-default ports reach DNS unchanged.
+        with patch(
+            "socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        ) as getaddrinfo:
+            invalid_port = tg.validate(
+                ToolCallRequest(name="fetch_webpage", arguments={"url": "https://example.com:invalid/"})
+            )
+            self.assertEqual(invalid_port.decision, Decision.BLOCK)
+            self.assertEqual(invalid_port.findings[0].category, "invalid_url")
+            getaddrinfo.assert_not_called()
+
+            for url, expected_port in (
+                ("http://example.com/page", 80),
+                ("https://example.com/page", 443),
+                ("https://example.com:8443/page", 8443),
+            ):
+                with self.subTest(url=url):
+                    result = tg.validate(ToolCallRequest(name="fetch_webpage", arguments={"url": url}))
+                    self.assertEqual(result.decision, Decision.ALLOW)
+                    self.assertEqual(getaddrinfo.call_args.args[:2], ("example.com", expected_port))
+                    getaddrinfo.reset_mock()
+
+        # Public DNS IP allowed
+        with patch(
+            "socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        ):
+            res_ok = tg.validate(
+                ToolCallRequest(name="fetch_webpage", arguments={"url": "https://example.com/page"})
+            )
+            self.assertEqual(res_ok.decision, Decision.ALLOW)
+
+        # DNS rebinding to internal/loopback IP blocked
+        with patch(
+            "socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))],
+        ):
+            res_rebind = tg.validate(
+                ToolCallRequest(name="fetch_webpage", arguments={"url": "http://rebind.attacker.example/admin"})
+            )
+            self.assertEqual(res_rebind.decision, Decision.BLOCK)
+            self.assertEqual(res_rebind.findings[0].category, "ssrf_dns_private_ip")
+
+        # DNS failure fails closed when fail_closed_on_dns_error=True
+        with patch("socket.getaddrinfo", side_effect=socket.gaierror("Name not resolved")):
+            res_fail = tg.validate(
+                ToolCallRequest(name="fetch_webpage", arguments={"url": "https://unknown.example/"})
+            )
+            self.assertEqual(res_fail.decision, Decision.BLOCK)
+            self.assertEqual(res_fail.findings[0].category, "ssrf_dns_resolution_failed")
 
 
 if __name__ == "__main__":

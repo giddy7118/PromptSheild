@@ -101,7 +101,7 @@ In [tool_guard.py](promptshield/detectors/tool_guard.py):
 1. **Default-deny tool allowlist:** Block any tool not explicitly defined in `policy.yaml`.
 2. **Session taint gating:** If `session_tainted=True` (untrusted external data contained suspicious directives), block any tool marked `sensitive: true` (e.g., `send_email`) to stop confused-deputy exfiltration.
 3. **Schema & bounds validation:** Reject unexpected arguments, missing required arguments, null bytes (`\x00`), and oversized strings.
-4. **SSRF protection (`url_args`):** Allow only `http`/`https`, forbid `user:pass@host` smuggling, and reject loopback, private, link-local (`169.254.169.254`), IPv4-mapped IPv6 (`::ffff:127.0.0.1`), integer/hex IP encodings, and `.local`/`.internal` hostnames.
+4. **SSRF protection (`url_args`):** Allow only `http`/`https`, forbid `user:pass@host` smuggling, reject loopback, private, link-local (`169.254.169.254`), IPv4-mapped IPv6 (`::ffff:127.0.0.1`), integer/hex IP encodings, `.local`/`.internal` hostnames, and resolve DNS (`socket.getaddrinfo`) to catch DNS-rebinding to private IPs.
 5. **Path & command protection:** Reject `..`, Windows backslashes, `.env`/`.ssh`/etc. sensitive paths, enforce `allowed_path_prefixes`, and reject shell metacharacters (`;`, `&&`, `|`, `` ` ``, `$(`).
 
 ---
@@ -124,7 +124,7 @@ In [output_guard.py](promptshield/detectors/output_guard.py):
 1. **Central Pipeline** ([pipeline.py](promptshield/pipeline.py)): Wraps every stage in `_run_fail_closed()` so any unexpected exception results in `Decision.BLOCK` when `fail_closed: true`.
 2. **In-App Python SDK** ([sdk.py](promptshield/sdk.py)): Provides `PromptShieldGuard.guard_chat()` and the `@protect_llm` decorator for direct integration inside Python LLM apps.
 3. **Reverse Proxy Gateway** ([core.py](promptshield/proxy/core.py), [fastapi_app.py](promptshield/proxy/fastapi_app.py), [aiohttp_app.py](promptshield/proxy/aiohttp_app.py)):
-   - Exposes OpenAI-compatible `POST /v1/chat/completions`
+   - Exposes OpenAI-compatible `POST /v1/chat/completions` (both JSON and buffered-inspection `stream: true` SSE responses)
    - Exposes standalone microservice sidecar endpoints: `POST /v1/guard/input`, `POST /v1/guard/output`, `POST /v1/guard/tool`, and `GET /health`
 
 ---

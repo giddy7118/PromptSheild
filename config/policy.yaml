@@ -22,6 +22,8 @@ tool_guard:
   enabled: true
   default_deny: true      # Any tool not explicitly listed below is blocked
   block_sensitive_when_tainted: true
+  resolve_dns_for_ssrf: true
+  fail_closed_on_dns_error: false # Set true in online production to reject unresolvable hosts
   allowed_url_domains: [] # Empty = allow public HTTP(S) domains not on blocklist; set domains to enforce strict allowlist
   blocked_url_domains:
     - "localhost"

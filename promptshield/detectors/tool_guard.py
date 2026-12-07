@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import posixpath
 import re
+import socket
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -206,6 +207,7 @@ class ToolGuard:
     def _check_url(self, raw_url: str, arg_name: str, findings: list[Finding]) -> None:
         try:
             parsed = urlparse(raw_url.strip())
+            parsed_port = parsed.port
         except Exception:
             findings.append(
                 Finding(
@@ -303,6 +305,64 @@ class ToolGuard:
                         message=f"URL host '{host}' is not in allowed_url_domains",
                     )
                 )
+                return
+
+        if self.policy.resolve_dns_for_ssrf:
+            port = parsed_port if parsed_port is not None else (443 if parsed.scheme.lower() == "https" else 80)
+            self._check_resolved_dns(host, port, arg_name, findings)
+
+    def _check_resolved_dns(
+        self,
+        host: str,
+        port: int,
+        arg_name: str,
+        findings: list[Finding],
+    ) -> None:
+        """Resolve hostname to IPs and block if any resolved address is internal/private."""
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except UnicodeError:
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="ssrf_dns_invalid_hostname",
+                    severity=Severity.HIGH,
+                    score=0.95,
+                    message=f"Hostname encoding failed for '{host}' in '{arg_name}'",
+                )
+            )
+            return
+        except OSError:
+            if self.policy.fail_closed_on_dns_error:
+                findings.append(
+                    Finding(
+                        detector="tool_guard",
+                        category="ssrf_dns_resolution_failed",
+                        severity=Severity.HIGH,
+                        score=0.95,
+                        message=f"DNS resolution failed for '{host}' in '{arg_name}'",
+                    )
+                )
+            return
+
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            resolved_ip = str(sockaddr[0]).split("%", 1)[0]
+            if _is_blocked_ip(resolved_ip):
+                findings.append(
+                    Finding(
+                        detector="tool_guard",
+                        category="ssrf_dns_private_ip",
+                        severity=Severity.CRITICAL,
+                        score=1.0,
+                        message=(
+                            f"SSRF blocked: host '{host}' resolved to internal IP '{resolved_ip}' in '{arg_name}'"
+                        ),
+                    )
+                )
+                return
 
     def _check_path(self, raw_path: str, arg_name: str, findings: list[Finding]) -> None:
         if "\\" in raw_path or ".." in raw_path.split("/") or raw_path.startswith("~"):

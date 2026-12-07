@@ -76,7 +76,67 @@ class TestProxyE2E(AioHTTPTestCase):
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "Safe response."}}],
             }
 
-        return create_aiohttp_app(POLICY_PATH, upstream_caller=mock_upstream)
+        return create_aiohttp_app(
+            POLICY_PATH,
+            upstream_caller=mock_upstream,
+            upstream_stream_caller=self._mock_upstream_stream,
+        )
+
+    async def _mock_upstream_stream(self, payload: dict, _headers: dict):
+        last_user = next(
+            (m["content"] for m in reversed(payload["messages"]) if m["role"] == "user"),
+            "",
+        )
+
+        async def _emit(chunks: list[dict]):
+            for chunk in chunks:
+                yield f"data: {json.dumps(chunk)}\n\n".encode("utf-8")
+            yield b"data: [DONE]\n\n"
+
+        if "STREAM_SPLIT_SECRET" in last_user:
+            chunks = [
+                {"id": "c1", "choices": [{"index": 0, "delta": {"content": "Key: AKIA"}}]},
+                {"id": "c1", "choices": [{"index": 0, "delta": {"content": "IOSFODNN7EXAMPLE"}, "finish_reason": "stop"}]},
+            ]
+            return 200, _emit(chunks)
+
+        if "STREAM_TOOL_SSRF" in last_user:
+            chunks = [
+                {
+                    "id": "c2",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "id": "tc1", "function": {"name": "fetch_webpage", "arguments": '{"url": "http://127.'}}
+                                ]
+                            },
+                        }
+                    ],
+                },
+                {
+                    "id": "c2",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "function": {"arguments": '0.0.1/secret"}'}}
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                },
+            ]
+            return 200, _emit(chunks)
+
+        chunks = [
+            {"id": "c3", "choices": [{"index": 0, "delta": {"content": "Hello "}}]},
+            {"id": "c3", "choices": [{"index": 0, "delta": {"content": "bob@example.org"}, "finish_reason": "stop"}]},
+        ]
+        return 200, _emit(chunks)
 
     async def test_health_endpoint(self) -> None:
         resp = await self.client.get("/health")
@@ -195,6 +255,48 @@ class TestProxyE2E(AioHTTPTestCase):
             headers={"Content-Type": "application/json"},
         )
         self.assertEqual(resp.status, 400)
+
+    async def test_stream_redacts_pii_and_emits_sse(self) -> None:
+        resp = await self.client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "Say hello"}],
+            },
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(resp.headers["Content-Type"].startswith("text/event-stream"))
+        body = await resp.text()
+        self.assertIn("[REDACTED_EMAIL]", body)
+        self.assertNotIn("bob@example.org", body)
+        self.assertIn("data: [DONE]", body)
+
+    async def test_stream_blocks_split_secret_across_chunks(self) -> None:
+        resp = await self.client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "STREAM_SPLIT_SECRET"}],
+            },
+        )
+        self.assertEqual(resp.status, 403)
+        data = await resp.json()
+        self.assertEqual(data["error"]["stage"], "output_guard")
+
+    async def test_stream_blocks_split_tool_call_ssrf(self) -> None:
+        resp = await self.client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "STREAM_TOOL_SSRF"}],
+            },
+        )
+        self.assertEqual(resp.status, 403)
+        data = await resp.json()
+        self.assertEqual(data["error"]["stage"], "tool_guard")
 
 
 if __name__ == "__main__":

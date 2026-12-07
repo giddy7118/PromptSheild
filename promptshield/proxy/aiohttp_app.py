@@ -8,7 +8,7 @@ from typing import Optional
 from aiohttp import web
 
 from promptshield.pipeline import SecurityPipeline
-from promptshield.proxy.core import ProxyEngine, UpstreamCaller
+from promptshield.proxy.core import ProxyEngine, UpstreamCaller, UpstreamStreamCaller
 
 
 def create_aiohttp_app(
@@ -16,6 +16,7 @@ def create_aiohttp_app(
     *,
     upstream_url: Optional[str] = None,
     upstream_caller: Optional[UpstreamCaller] = None,
+    upstream_stream_caller: Optional[UpstreamStreamCaller] = None,
 ) -> web.Application:
     """Create an aiohttp web Application exposing PromptShield proxy & sidecar endpoints."""
     resolved_policy = policy_path or os.environ.get("PROMPTSHIELD_POLICY")
@@ -24,6 +25,7 @@ def create_aiohttp_app(
         pipeline,
         upstream_url=upstream_url,
         upstream_caller=upstream_caller,
+        upstream_stream_caller=upstream_stream_caller,
     )
 
     app = web.Application()
@@ -38,12 +40,24 @@ def create_aiohttp_app(
     async def health(_request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "service": "promptshield"})
 
-    async def chat_completions(request: web.Request) -> web.Response:
+    async def chat_completions(request: web.Request) -> web.StreamResponse:
         body = await _read_json(request)
         if body is None:
             return web.json_response(
                 {"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
                 status=400,
+            )
+        if body.get("stream") is True:
+            status, sse_bytes, err_payload = await engine.handle_chat_completions_stream(
+                body, dict(request.headers)
+            )
+            if err_payload is not None or sse_bytes is None:
+                return web.json_response(err_payload or {}, status=status)
+            return web.Response(
+                body=sse_bytes,
+                status=status,
+                content_type="text/event-stream",
+                headers={"Cache-Control": "no-cache"},
             )
         status, payload = await engine.handle_chat_completions(body, dict(request.headers))
         return web.json_response(payload, status=status)

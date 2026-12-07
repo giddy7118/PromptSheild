@@ -108,6 +108,8 @@ class ToolPolicy(BaseModel):
     enabled: bool = True
     default_deny: bool = True
     block_sensitive_when_tainted: bool = True
+    resolve_dns_for_ssrf: bool = True
+    fail_closed_on_dns_error: bool = False
     allowed_url_domains: list[str] = Field(default_factory=list)
     blocked_url_domains: list[str] = Field(
         default_factory=lambda: ["localhost", "metadata.google.internal"]

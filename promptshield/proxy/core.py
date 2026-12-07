@@ -2,14 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
-from typing import Any, Awaitable, Callable, Optional
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 from promptshield.models import ChatMessage, Decision, ToolCallRequest
 from promptshield.pipeline import SecurityPipeline
 
 UpstreamCaller = Callable[[dict[str, Any], dict[str, str]], Awaitable[tuple[int, dict[str, Any]]]]
+UpstreamStreamCaller = Callable[
+    [dict[str, Any], dict[str, str]], Awaitable[tuple[int, AsyncIterator[bytes]]]
+]
+
+_MAX_STREAM_BYTES = 2_000_000
+
+
+def _build_forward_headers(headers: dict[str, str]) -> dict[str, str]:
+    forward_headers = {"Content-Type": "application/json"}
+    if "authorization" in headers:
+        forward_headers["Authorization"] = headers["authorization"]
+    elif "Authorization" in headers:
+        forward_headers["Authorization"] = headers["Authorization"]
+    return forward_headers
 
 
 async def _default_upstream_caller(
@@ -19,11 +35,7 @@ async def _default_upstream_caller(
     timeout_seconds: float = 60.0,
 ) -> tuple[int, dict[str, Any]]:
     """Forward sanitized payload to an upstream OpenAI-compatible HTTP endpoint."""
-    forward_headers = {"Content-Type": "application/json"}
-    if "authorization" in headers:
-        forward_headers["Authorization"] = headers["authorization"]
-    elif "Authorization" in headers:
-        forward_headers["Authorization"] = headers["Authorization"]
+    forward_headers = _build_forward_headers(headers)
 
     try:
         import httpx
@@ -41,6 +53,58 @@ async def _default_upstream_caller(
                 return resp.status, data
 
 
+async def _default_upstream_stream_caller(
+    upstream_url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout_seconds: float = 60.0,
+) -> tuple[int, AsyncIterator[bytes]]:
+    """Open an upstream SSE stream and yield raw chunks safely."""
+    forward_headers = _build_forward_headers(headers)
+
+    try:
+        import httpx
+
+        client = httpx.AsyncClient(timeout=timeout_seconds)
+        req = client.build_request("POST", upstream_url, json=payload, headers=forward_headers)
+        resp = await client.send(req, stream=True)
+
+        async def _iter_httpx() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in resp.aiter_bytes():
+                    yield chunk
+            finally:
+                await resp.aclose()
+                await client.aclose()
+
+        return resp.status_code, _iter_httpx()
+    except ImportError:
+        import aiohttp
+
+        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+        session = aiohttp.ClientSession(timeout=timeout)
+        resp = await session.post(upstream_url, json=payload, headers=forward_headers)
+
+        async def _iter_aiohttp() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in resp.content.iter_any():
+                    yield chunk
+            finally:
+                resp.release()
+                await session.close()
+
+        return resp.status, _iter_aiohttp()
+
+
+@dataclass
+class _PreparedProxyRequest:
+    request_id: str
+    upstream_payload: dict[str, Any]
+    raw_system_prompt: str
+    canary_token: Optional[str]
+    session_tainted: bool
+
+
 class ProxyEngine:
     """Core async security proxy sitting between clients and upstream LLM providers."""
 
@@ -50,6 +114,7 @@ class ProxyEngine:
         *,
         upstream_url: Optional[str] = None,
         upstream_caller: Optional[UpstreamCaller] = None,
+        upstream_stream_caller: Optional[UpstreamStreamCaller] = None,
     ) -> None:
         self.pipeline = pipeline or SecurityPipeline()
         self.upstream_url = upstream_url or os.environ.get(
@@ -57,6 +122,7 @@ class ProxyEngine:
             "https://api.openai.com/v1/chat/completions",
         )
         self._upstream_caller = upstream_caller
+        self._upstream_stream_caller = upstream_stream_caller
 
     async def _call_upstream(
         self, payload: dict[str, Any], headers: dict[str, str]
@@ -64,6 +130,13 @@ class ProxyEngine:
         if self._upstream_caller is not None:
             return await self._upstream_caller(payload, headers)
         return await _default_upstream_caller(self.upstream_url, payload, headers)
+
+    async def _call_upstream_stream(
+        self, payload: dict[str, Any], headers: dict[str, str]
+    ) -> tuple[int, AsyncIterator[bytes]]:
+        if self._upstream_stream_caller is not None:
+            return await self._upstream_stream_caller(payload, headers)
+        return await _default_upstream_stream_caller(self.upstream_url, payload, headers)
 
     def _block_response(
         self,
@@ -89,17 +162,13 @@ class ProxyEngine:
             },
         )
 
-    async def handle_chat_completions(
-        self,
-        body: dict[str, Any],
-        headers: Optional[dict[str, str]] = None,
-    ) -> tuple[int, dict[str, Any]]:
+    def _prepare_request(
+        self, body: dict[str, Any]
+    ) -> tuple[Optional[_PreparedProxyRequest], Optional[tuple[int, dict[str, Any]]]]:
         request_id = self.pipeline.new_request_id()
-        req_headers = headers or {}
-
         raw_messages = body.get("messages")
         if not isinstance(raw_messages, list) or not raw_messages:
-            return (
+            return None, (
                 400,
                 {
                     "error": {
@@ -113,7 +182,7 @@ class ProxyEngine:
         try:
             parsed_messages = [ChatMessage.model_validate(m) for m in raw_messages]
         except Exception as exc:
-            return (
+            return None, (
                 400,
                 {
                     "error": {
@@ -127,7 +196,7 @@ class ProxyEngine:
         # 1. Input Firewall
         in_res = self.pipeline.check_messages(parsed_messages, request_id=request_id)
         if in_res.is_blocked:
-            return self._block_response(
+            return None, self._block_response(
                 request_id=request_id,
                 stage="input_firewall",
                 reason=in_res.blocked_reason or "Adversarial input detected",
@@ -151,7 +220,7 @@ class ProxyEngine:
                 if ctx_res.metadata.get("session_tainted"):
                     session_tainted = True
                 if ctx_res.is_blocked:
-                    return self._block_response(
+                    return None, self._block_response(
                         request_id=request_id,
                         stage="indirect_guard",
                         reason=ctx_res.blocked_reason or "Indirect prompt injection detected",
@@ -197,9 +266,75 @@ class ProxyEngine:
         upstream_payload = {k: v for k, v in body.items() if k != "untrusted_context"}
         upstream_payload["messages"] = upstream_messages
 
-        # 4. Forward to Upstream LLM (fail-closed on transport error)
+        return (
+            _PreparedProxyRequest(
+                request_id=request_id,
+                upstream_payload=upstream_payload,
+                raw_system_prompt=raw_system_prompt,
+                canary_token=canary_token,
+                session_tainted=session_tainted,
+            ),
+            None,
+        )
+
+    async def _validate_tool_calls(
+        self,
+        tool_calls: list[dict[str, Any]],
+        *,
+        prepared: _PreparedProxyRequest,
+    ) -> Optional[tuple[int, dict[str, Any]]]:
+        for tc_raw in tool_calls:
+            func = tc_raw.get("function") or {}
+            tool_name = str(func.get("name") or tc_raw.get("name") or "")
+            raw_args = func.get("arguments", tc_raw.get("arguments", {}))
+            if isinstance(raw_args, str):
+                try:
+                    parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                except json.JSONDecodeError:
+                    return self._block_response(
+                        request_id=prepared.request_id,
+                        stage="tool_guard",
+                        reason=f"Malformed JSON arguments for tool '{tool_name}'",
+                        risk_score=1.0,
+                        categories=["malformed_tool_args"],
+                    )
+            elif isinstance(raw_args, dict):
+                parsed_args = raw_args
+            else:
+                parsed_args = {}
+
+            tc_res = await asyncio.to_thread(
+                self.pipeline.check_tool_call,
+                ToolCallRequest(
+                    id=tc_raw.get("id"),
+                    name=tool_name,
+                    arguments=parsed_args,
+                ),
+                session_tainted=prepared.session_tainted,
+                request_id=prepared.request_id,
+            )
+            if tc_res.is_blocked:
+                return self._block_response(
+                    request_id=prepared.request_id,
+                    stage="tool_guard",
+                    reason=tc_res.blocked_reason or f"Tool call '{tool_name}' blocked",
+                    risk_score=tc_res.risk_score,
+                    categories=[f.category for f in tc_res.findings],
+                )
+        return None
+
+    async def handle_chat_completions(
+        self,
+        body: dict[str, Any],
+        headers: Optional[dict[str, str]] = None,
+    ) -> tuple[int, dict[str, Any]]:
+        req_headers = headers or {}
+        prepared, err = self._prepare_request(body)
+        if err is not None or prepared is None:
+            return err  # type: ignore[return-value]
+
         try:
-            status, upstream_data = await self._call_upstream(upstream_payload, req_headers)
+            status, upstream_data = await self._call_upstream(prepared.upstream_payload, req_headers)
         except Exception as exc:
             return (
                 502,
@@ -207,7 +342,7 @@ class ProxyEngine:
                     "error": {
                         "type": "upstream_error",
                         "message": f"Upstream LLM request failed: {type(exc).__name__}",
-                        "request_id": request_id,
+                        "request_id": prepared.request_id,
                     }
                 },
             )
@@ -215,63 +350,27 @@ class ProxyEngine:
         if status >= 400:
             return status, upstream_data
 
-        # 5. Validate Upstream Tool Calls & Output Choices
         choices = upstream_data.get("choices") or []
         overall_decision = Decision.ALLOW.value
         for choice in choices:
             message = choice.get("message") or {}
+            tool_err = await self._validate_tool_calls(
+                message.get("tool_calls") or [], prepared=prepared
+            )
+            if tool_err is not None:
+                return tool_err
 
-            # 5a. Tool Call Validation
-            for tc_raw in message.get("tool_calls") or []:
-                func = tc_raw.get("function") or {}
-                tool_name = str(func.get("name") or tc_raw.get("name") or "")
-                raw_args = func.get("arguments", tc_raw.get("arguments", {}))
-                if isinstance(raw_args, str):
-                    try:
-                        parsed_args = json.loads(raw_args) if raw_args.strip() else {}
-                    except json.JSONDecodeError:
-                        return self._block_response(
-                            request_id=request_id,
-                            stage="tool_guard",
-                            reason=f"Malformed JSON arguments for tool '{tool_name}'",
-                            risk_score=1.0,
-                            categories=["malformed_tool_args"],
-                        )
-                elif isinstance(raw_args, dict):
-                    parsed_args = raw_args
-                else:
-                    parsed_args = {}
-
-                tc_res = self.pipeline.check_tool_call(
-                    ToolCallRequest(
-                        id=tc_raw.get("id"),
-                        name=tool_name,
-                        arguments=parsed_args,
-                    ),
-                    session_tainted=session_tainted,
-                    request_id=request_id,
-                )
-                if tc_res.is_blocked:
-                    return self._block_response(
-                        request_id=request_id,
-                        stage="tool_guard",
-                        reason=tc_res.blocked_reason or f"Tool call '{tool_name}' blocked",
-                        risk_score=tc_res.risk_score,
-                        categories=[f.category for f in tc_res.findings],
-                    )
-
-            # 5b. Output & Data Leak Guard
             content = message.get("content")
             if isinstance(content, str) and content:
                 out_res = self.pipeline.check_output(
                     content,
-                    system_prompt=raw_system_prompt,
-                    canary_token=canary_token,
-                    request_id=request_id,
+                    system_prompt=prepared.raw_system_prompt,
+                    canary_token=prepared.canary_token,
+                    request_id=prepared.request_id,
                 )
                 if out_res.is_blocked:
                     return self._block_response(
-                        request_id=request_id,
+                        request_id=prepared.request_id,
                         stage="output_guard",
                         reason=out_res.blocked_reason or "Output blocked due to data leak policy",
                         risk_score=out_res.risk_score,
@@ -282,11 +381,182 @@ class ProxyEngine:
                     overall_decision = Decision.REDACT.value
 
         upstream_data["promptshield"] = {
-            "request_id": request_id,
+            "request_id": prepared.request_id,
             "decision": overall_decision,
-            "session_tainted": session_tainted,
+            "session_tainted": prepared.session_tainted,
         }
         return status, upstream_data
+
+    async def handle_chat_completions_stream(
+        self,
+        body: dict[str, Any],
+        headers: Optional[dict[str, str]] = None,
+    ) -> tuple[int, Optional[bytes], Optional[dict[str, Any]]]:
+        """Buffer and inspect an SSE upstream stream before emitting sanitized SSE bytes.
+
+        Returns `(status, sse_bytes, error_json)`. Nothing is flushed to the caller until
+        the full streamed response passes ToolGuard and OutputGuard (preventing token-by-token
+        leakage of canary tokens, secrets, or PII).
+        """
+        req_headers = headers or {}
+        prepared, err = self._prepare_request(body)
+        if err is not None or prepared is None:
+            assert err is not None
+            return err[0], None, err[1]
+
+        try:
+            status, chunk_iter = await self._call_upstream_stream(
+                prepared.upstream_payload, req_headers
+            )
+        except Exception as exc:
+            return (
+                502,
+                None,
+                {
+                    "error": {
+                        "type": "upstream_error",
+                        "message": f"Upstream LLM stream failed: {type(exc).__name__}",
+                        "request_id": prepared.request_id,
+                    }
+                },
+            )
+
+        raw_buffer = bytearray()
+        try:
+            async for chunk in chunk_iter:
+                raw_buffer.extend(chunk)
+                if len(raw_buffer) > _MAX_STREAM_BYTES:
+                    return (
+                        502,
+                        None,
+                        {
+                            "error": {
+                                "type": "upstream_error",
+                                "message": "Upstream stream exceeded maximum inspection buffer",
+                                "request_id": prepared.request_id,
+                            }
+                        },
+                    )
+        except Exception as exc:
+            return (
+                502,
+                None,
+                {
+                    "error": {
+                        "type": "upstream_error",
+                        "message": f"Error reading upstream stream: {type(exc).__name__}",
+                        "request_id": prepared.request_id,
+                    }
+                },
+            )
+
+        raw_text = raw_buffer.decode("utf-8", errors="replace")
+        if status >= 400:
+            try:
+                return status, None, json.loads(raw_text)
+            except Exception:
+                return status, None, {
+                    "error": {
+                        "type": "upstream_error",
+                        "message": raw_text[:500] or "Upstream returned an error",
+                        "request_id": prepared.request_id,
+                    }
+                }
+
+        # Reassemble OpenAI SSE delta chunks by choice index
+        meta: dict[str, Any] = {"id": f"chatcmpl-{prepared.request_id}", "object": "chat.completion.chunk"}
+        content_parts: dict[int, list[str]] = {}
+        tool_calls_acc: dict[int, dict[int, dict[str, Any]]] = {}
+        finish_reasons: dict[int, Optional[str]] = {}
+
+        for line in raw_text.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("data:"):
+                continue
+            data_str = stripped[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                evt = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+
+            for key in ("id", "model", "created"):
+                if key in evt:
+                    meta[key] = evt[key]
+
+            for ch in evt.get("choices") or []:
+                c_idx = int(ch.get("index", 0))
+                if ch.get("finish_reason") is not None:
+                    finish_reasons[c_idx] = ch["finish_reason"]
+                delta = ch.get("delta") or {}
+                if isinstance(delta.get("content"), str):
+                    content_parts.setdefault(c_idx, []).append(delta["content"])
+                for tc_delta in delta.get("tool_calls") or []:
+                    tc_idx = int(tc_delta.get("index", 0))
+                    entry = tool_calls_acc.setdefault(c_idx, {}).setdefault(
+                        tc_idx,
+                        {"id": tc_delta.get("id"), "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if tc_delta.get("id"):
+                        entry["id"] = tc_delta["id"]
+                    fn = tc_delta.get("function") or {}
+                    if fn.get("name"):
+                        entry["function"]["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        entry["function"]["arguments"] += str(fn["arguments"])
+
+        # Validate accumulated tool calls and content across all choices
+        all_indices = sorted(set(content_parts) | set(tool_calls_acc) | set(finish_reasons) | {0})
+        sse_lines: list[str] = []
+
+        for c_idx in all_indices:
+            tcs = [tool_calls_acc[c_idx][k] for k in sorted(tool_calls_acc.get(c_idx, {}))]
+            tool_err = await self._validate_tool_calls(tcs, prepared=prepared)
+            if tool_err is not None:
+                return tool_err[0], None, tool_err[1]
+
+            assembled = "".join(content_parts.get(c_idx, []))
+            final_content = assembled
+            if assembled:
+                out_res = self.pipeline.check_output(
+                    assembled,
+                    system_prompt=prepared.raw_system_prompt,
+                    canary_token=prepared.canary_token,
+                    request_id=prepared.request_id,
+                )
+                if out_res.is_blocked:
+                    block_status, block_body = self._block_response(
+                        request_id=prepared.request_id,
+                        stage="output_guard",
+                        reason=out_res.blocked_reason or "Streamed output blocked due to data leak policy",
+                        risk_score=out_res.risk_score,
+                        categories=[f.category for f in out_res.findings],
+                    )
+                    return block_status, None, block_body
+                if out_res.decision == Decision.REDACT and out_res.sanitized_text is not None:
+                    final_content = out_res.sanitized_text
+
+            delta_obj: dict[str, Any] = {"role": "assistant"}
+            if final_content:
+                delta_obj["content"] = final_content
+            if tcs:
+                delta_obj["tool_calls"] = tcs
+
+            chunk_evt = {
+                **meta,
+                "choices": [
+                    {
+                        "index": c_idx,
+                        "delta": delta_obj,
+                        "finish_reason": finish_reasons.get(c_idx, "stop"),
+                    }
+                ],
+            }
+            sse_lines.append(f"data: {json.dumps(chunk_evt)}\n\n")
+
+        sse_lines.append("data: [DONE]\n\n")
+        return 200, "".join(sse_lines).encode("utf-8"), None
 
     async def handle_guard_input(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         request_id = self.pipeline.new_request_id()
@@ -331,6 +601,11 @@ class ProxyEngine:
                 }
             }
         tainted = bool(body.get("session_tainted", False))
-        res = self.pipeline.check_tool_call(tc, session_tainted=tainted, request_id=request_id)
+        res = await asyncio.to_thread(
+            self.pipeline.check_tool_call,
+            tc,
+            session_tainted=tainted,
+            request_id=request_id,
+        )
         status = 403 if res.is_blocked else 200
         return status, {"request_id": request_id, **res.model_dump()}
