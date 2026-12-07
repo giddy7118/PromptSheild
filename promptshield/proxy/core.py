@@ -509,28 +509,34 @@ class ProxyEngine:
             return err[0], None, err[1]
 
         raw_buffer = bytearray()
-        status = 502
+
+        async def _collect_stream() -> tuple[int, Optional[tuple[int, Optional[bytes], Optional[dict[str, Any]]]]]:
+            async with self._open_upstream_stream(
+                prepared.upstream_payload, req_headers
+            ) as (opened_status, chunk_iter):
+                async for chunk in chunk_iter:
+                    raw_buffer.extend(chunk)
+                    if len(raw_buffer) > _MAX_STREAM_BYTES:
+                        return opened_status, (
+                            502,
+                            None,
+                            {
+                                "error": {
+                                    "type": "upstream_error",
+                                    "message": "Upstream stream exceeded maximum inspection buffer",
+                                    "request_id": prepared.request_id,
+                                }
+                            },
+                        )
+                return opened_status, None
+
         try:
-            async with asyncio.timeout(self.stream_timeout_seconds):
-                async with self._open_upstream_stream(
-                    prepared.upstream_payload, req_headers
-                ) as (opened_status, chunk_iter):
-                    status = opened_status
-                    async for chunk in chunk_iter:
-                        raw_buffer.extend(chunk)
-                        if len(raw_buffer) > _MAX_STREAM_BYTES:
-                            return (
-                                502,
-                                None,
-                                {
-                                    "error": {
-                                        "type": "upstream_error",
-                                        "message": "Upstream stream exceeded maximum inspection buffer",
-                                        "request_id": prepared.request_id,
-                                    }
-                                },
-                            )
-        except TimeoutError:
+            status, overflow_err = await asyncio.wait_for(
+                _collect_stream(), timeout=self.stream_timeout_seconds
+            )
+            if overflow_err is not None:
+                return overflow_err
+        except (asyncio.TimeoutError, TimeoutError):
             return (
                 502,
                 None,

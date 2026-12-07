@@ -92,9 +92,43 @@ class TestRedTeamAndHardening(unittest.TestCase):
         for ok_path in ["/workspace/dev/config.json", "/workspace/sys/readme.md"]:
             res_ok = tg.validate(ToolCallRequest(name="read_public_file", arguments={"path": ok_path}))
             self.assertEqual(res_ok.decision, Decision.ALLOW, f"False positive on: {ok_path}")
-        for root_sys in ["/dev/null", "/sys/kernel/notes"]:
+        for root_sys in ["/dev/null", "//dev/null", "/sys/kernel/notes", "//sys/kernel/notes", "//etc/passwd"]:
             res_bad = tg.validate(ToolCallRequest(name="read_public_file", arguments={"path": root_sys}))
             self.assertEqual(res_bad.decision, Decision.BLOCK, f"Failed to block: {root_sys}")
+
+        # Even without allowed_path_prefixes, relative and double-slash sensitive paths are blocked
+        tg_no_prefix = ToolGuard(
+            ToolPolicy(
+                default_deny=True,
+                allowed_path_prefixes=[],
+                tools={
+                    "read_public_file": ToolRule(
+                        allowed_args=["path"], required_args=["path"], path_args=["path"]
+                    )
+                },
+            )
+        )
+        for bad_sens in [
+            "etc/passwd",
+            "etc/shadow",
+            "//etc/passwd",
+            "//etc/shadow",
+            "dev/config.json",
+            "//dev/sda",
+            "proc/self/environ",
+            "//proc/self/environ",
+            "sys/kernel/notes",
+        ]:
+            res_sens = tg_no_prefix.validate(
+                ToolCallRequest(name="read_public_file", arguments={"path": bad_sens})
+            )
+            self.assertEqual(res_sens.decision, Decision.BLOCK, f"Failed sensitive check: {bad_sens}")
+        self.assertEqual(
+            tg_no_prefix.validate(
+                ToolCallRequest(name="read_public_file", arguments={"path": "workspace/dev/config.json"})
+            ).decision,
+            Decision.ALLOW,
+        )
 
     def test_semantic_detector_catches_paraphrased_attacks_without_false_positives(self) -> None:
         fw = InputFirewall(

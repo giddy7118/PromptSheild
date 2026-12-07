@@ -23,9 +23,10 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SENSITIVE_PATH_RE = re.compile(
     r"(?:(?:^|/)(?:"
     r"\.env(?:\.|$)|\.ssh(?:/|$)|\.aws(?:/|$)|\.git(?:/|$)|\.kube(?:/|$)|"
-    r"\.npmrc$|\.pypirc$|id_rsa(?:\.pub)?$|id_ed25519(?:\.pub)?$"
-    r")|^/(?:"
-    r"etc/passwd$|etc/shadow$|proc/(?:self|\d+)(?:/|$)|sys(?:/|$)|dev(?:/|$)"
+    r"\.npmrc$|\.pypirc$|id_rsa(?:\.pub)?$|id_ed25519(?:\.pub)?$|"
+    r"etc/passwd$|etc/shadow$"
+        r")|^/*(?:"
+    r"proc/(?:self|\d+)(?:/|$)|sys(?:/|$)|dev(?:/|$)"
     r"))",
     re.IGNORECASE,
 )
@@ -459,6 +460,8 @@ class ToolGuard:
             return
 
         normalized = posixpath.normpath(decoded_path)
+        if normalized.startswith("//"):
+            normalized = "/" + normalized.lstrip("/")
         if ".." in normalized.split("/"):
             findings.append(
                 Finding(
