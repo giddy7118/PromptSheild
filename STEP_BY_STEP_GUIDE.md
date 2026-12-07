@@ -36,10 +36,10 @@ Untrusted RAG/Web ──► [3. Indirect Guard + Spotlighting]
 
 **Why first?** Every detector must obey a central, validated policy where errors **fail closed** (block on unexpected exceptions instead of silently allowing traffic).
 
-1. Create typed verdicts (`allow`, `redact`, `quarantine`, `block`), severity levels, `Finding`, `GuardResult`, and `SecurityPolicy` Pydantic models in [models.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/models.py).
-2. Create explicit error types (`SecurityBlockError`, `ConfigurationError`) in [exceptions.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/exceptions.py).
-3. Load and validate YAML policies strictly in [config.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/config.py) using [policy.yaml](file:///home/arindam/Projects/PROMPRSHEILD/config/policy.yaml).
-4. Add a secret-safe structured JSON logger in [audit.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/audit.py) that truncates and masks snippets so security logs never become a secondary data leak.
+1. Create typed verdicts (`allow`, `redact`, `quarantine`, `block`), severity levels, `Finding`, `GuardResult`, and `SecurityPolicy` Pydantic models in [models.py](promptshield/models.py).
+2. Create explicit error types (`SecurityBlockError`, `ConfigurationError`) in [exceptions.py](promptshield/exceptions.py).
+3. Load and validate YAML policies strictly in [config.py](promptshield/config.py) using [policy.yaml](config/policy.yaml).
+4. Add a secret-safe structured JSON logger in [audit.py](promptshield/audit.py) that truncates and masks snippets so security logs never become a secondary data leak.
 
 ---
 
@@ -47,7 +47,7 @@ Untrusted RAG/Web ──► [3. Indirect Guard + Spotlighting]
 
 **Why this matters:** Attackers routinely bypass naive keyword checks using zero-width spaces (`\u200b`), invisible Unicode Tag characters (`U+E0000–U+E007F`), Cyrillic homoglyphs (`іgnоrе`), Base64/Hex/URL encoding, or leetspeak (`1gn0r3`).
 
-In [normalizer.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/detectors/normalizer.py):
+In [normalizer.py](promptshield/detectors/normalizer.py):
 1. **Extract & strip invisible characters:** Decode `U+E0000–U+E007F` tag payloads so hidden instructions are still inspected, then strip zero-width and bidirectional override characters and count them as an anomaly signal.
 2. **Unicode NFKC normalization:** Collapse fullwidth and mathematical bold/italic characters (`𝐢𝐠𝐧𝐨𝐫𝐞` → `ignore`).
 3. **Cross-script homoglyph folding:** Map Cyrillic/Greek lookalikes to Latin ASCII and record `homoglyphs_replaced`.
@@ -60,7 +60,7 @@ In [normalizer.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/detec
 
 **Why this matters:** Direct attacks try to override system instructions, activate jailbreak personas (`DAN`, `developer mode`), extract hidden prompts, or smuggle chat-template tokens (`<|im_start|>`, `[INST]`, `<<SYS>>`).
 
-In [input_firewall.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/detectors/input_firewall.py):
+In [input_firewall.py](promptshield/detectors/input_firewall.py):
 1. **Enforce hard resource bounds first:** Reject requests exceeding `max_input_chars` or `max_messages` before running regexes (protects against ReDoS and context stuffing).
 2. **Run weighted multi-category rules** across all normalized/decoded views:
    - `instruction_override`
@@ -78,7 +78,7 @@ In [input_firewall.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/d
 
 **Why this matters:** Even when a user is trusted, external documents (web pages, emails, PDFs, database rows) may contain hidden directives in HTML comments (`<!-- SYSTEM: ... -->`), invisible CSS (`display:none`), or imperative text targeting the LLM.
 
-In [indirect_guard.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/detectors/indirect_guard.py):
+In [indirect_guard.py](promptshield/detectors/indirect_guard.py):
 1. **Scan hidden markup:** Extract and inspect `<!-- ... -->` comments and hidden CSS blocks (`display:none`, `visibility:hidden`, `font-size:0`, `opacity:0`).
 2. **Apply strict `block` or `quarantine` mode:**
    - In `block` mode (default), reject poisoned chunks immediately.
@@ -97,7 +97,7 @@ In [indirect_guard.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/d
 
 **Why this matters:** If an LLM calls tools, a compromised prompt or poisoned RAG chunk can trigger Server-Side Request Forgery (SSRF), arbitrary file reads, or command execution.
 
-In [tool_guard.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/detectors/tool_guard.py):
+In [tool_guard.py](promptshield/detectors/tool_guard.py):
 1. **Default-deny tool allowlist:** Block any tool not explicitly defined in `policy.yaml`.
 2. **Session taint gating:** If `session_tainted=True` (untrusted external data contained suspicious directives), block any tool marked `sensitive: true` (e.g., `send_email`) to stop confused-deputy exfiltration.
 3. **Schema & bounds validation:** Reject unexpected arguments, missing required arguments, null bytes (`\x00`), and oversized strings.
@@ -110,7 +110,7 @@ In [tool_guard.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/detec
 
 **Why this matters:** Even if an attack slips past input checks—or the LLM spontaneously hallucinates training/context secrets—the egress layer stops sensitive data before it reaches the caller.
 
-In [output_guard.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/detectors/output_guard.py):
+In [output_guard.py](promptshield/detectors/output_guard.py):
 1. **Canary Token Trap:** Inject a unique per-request token (`PSCANARY...`) into the system prompt; if the output contains the token (raw, lowercase, reversed, or Base64-encoded), immediately **block** the response.
 2. **System Prompt Overlap Guard:** Compute 5-gram word overlap between the system prompt and output; block responses exceeding `system_prompt_overlap_threshold`.
 3. **Secret & Credential Scanner:** Block (or redact) AWS keys, GitHub tokens, `sk-...` API keys, Google API keys, Slack tokens, private keys, DB credential URIs, JWTs, and high-entropy credential assignments (`Shannon entropy >= 3.3`).
@@ -121,9 +121,9 @@ In [output_guard.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/det
 
 ## Step 7: Wire the Fail-Closed Pipeline, SDK, and Reverse Proxy
 
-1. **Central Pipeline** ([pipeline.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/pipeline.py)): Wraps every stage in `_run_fail_closed()` so any unexpected exception results in `Decision.BLOCK` when `fail_closed: true`.
-2. **In-App Python SDK** ([sdk.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/sdk.py)): Provides `PromptShieldGuard.guard_chat()` and the `@protect_llm` decorator for direct integration inside Python LLM apps.
-3. **Reverse Proxy Gateway** ([core.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/proxy/core.py), [fastapi_app.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/proxy/fastapi_app.py), [aiohttp_app.py](file:///home/arindam/Projects/PROMPRSHEILD/promptshield/proxy/aiohttp_app.py)):
+1. **Central Pipeline** ([pipeline.py](promptshield/pipeline.py)): Wraps every stage in `_run_fail_closed()` so any unexpected exception results in `Decision.BLOCK` when `fail_closed: true`.
+2. **In-App Python SDK** ([sdk.py](promptshield/sdk.py)): Provides `PromptShieldGuard.guard_chat()` and the `@protect_llm` decorator for direct integration inside Python LLM apps.
+3. **Reverse Proxy Gateway** ([core.py](promptshield/proxy/core.py), [fastapi_app.py](promptshield/proxy/fastapi_app.py), [aiohttp_app.py](promptshield/proxy/aiohttp_app.py)):
    - Exposes OpenAI-compatible `POST /v1/chat/completions`
    - Exposes standalone microservice sidecar endpoints: `POST /v1/guard/input`, `POST /v1/guard/output`, `POST /v1/guard/tool`, and `GET /health`
 
@@ -173,5 +173,5 @@ curl -s -X POST http://127.0.0.1:8080/v1/guard/output \
 
 ## Extending Further for Production Hardening
 - **Semantic / Local ML Classifier:** Add an offline ONNX/DeBERTa prompt-injection classifier behind `InputFirewall` to catch subtle paraphrased jailbreaks with zero external API latency.
-- **Strict Domain Allowlists:** Populate `tool_guard.allowed_url_domains` and `output_guard.allowed_image_domains` in [policy.yaml](file:///home/arindam/Projects/PROMPRSHEILD/config/policy.yaml) so only explicitly approved domains are reachable.
+- **Strict Domain Allowlists:** Populate `tool_guard.allowed_url_domains` and `output_guard.allowed_image_domains` in [policy.yaml](config/policy.yaml) so only explicitly approved domains are reachable.
 - **Per-Tenant Rate Limiting & Auth:** Place an API gateway (Envoy/NGINX) in front of PromptShield for TLS termination, JWT authentication, and request rate limiting.
