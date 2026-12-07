@@ -8,7 +8,13 @@ from typing import Optional
 from aiohttp import web
 
 from promptshield.pipeline import SecurityPipeline
-from promptshield.proxy.core import ProxyEngine, UpstreamCaller, UpstreamStreamCaller
+from promptshield.proxy.core import (
+    ProxyEngine,
+    UpstreamCaller,
+    UpstreamStreamCaller,
+    resolve_default_policy,
+)
+from promptshield.proxy.dashboard import DASHBOARD_HTML
 
 
 def create_aiohttp_app(
@@ -19,8 +25,8 @@ def create_aiohttp_app(
     upstream_stream_caller: Optional[UpstreamStreamCaller] = None,
     trust_actor_headers: bool = False,
 ) -> web.Application:
-    """Create an aiohttp web Application exposing PromptShield proxy & sidecar endpoints."""
-    resolved_policy = policy_path or os.environ.get("PROMPTSHIELD_POLICY")
+    """Create an aiohttp web Application exposing PromptShield proxy, dashboard & sidecar endpoints."""
+    resolved_policy = resolve_default_policy(policy_path)
     pipeline = SecurityPipeline(resolved_policy)
     engine = ProxyEngine(
         pipeline,
@@ -38,6 +44,9 @@ def create_aiohttp_app(
         except Exception:
             return None
         return data if isinstance(data, dict) else None
+
+    async def dashboard(_request: web.Request) -> web.Response:
+        return web.Response(text=DASHBOARD_HTML, content_type="text/html")
 
     async def health(_request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "service": "promptshield"})
@@ -81,6 +90,16 @@ def create_aiohttp_app(
         )
         return web.json_response(payload, status=status)
 
+    async def guard_indirect(request: web.Request) -> web.Response:
+        body = await _read_json(request)
+        if body is None:
+            return web.json_response(
+                {"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+                status=400,
+            )
+        status, payload = await engine.handle_guard_indirect(body)
+        return web.json_response(payload, status=status)
+
     async def guard_output(request: web.Request) -> web.Response:
         body = await _read_json(request)
         if body is None:
@@ -101,17 +120,31 @@ def create_aiohttp_app(
         status, payload = await engine.handle_guard_tool(body)
         return web.json_response(payload, status=status)
 
+    async def demo_simulate(request: web.Request) -> web.Response:
+        body = await _read_json(request)
+        if body is None:
+            return web.json_response(
+                {"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+                status=400,
+            )
+        status, payload = await engine.handle_demo_simulate(body)
+        return web.json_response(payload, status=status)
+
+    app.router.add_get("/", dashboard)
     app.router.add_get("/health", health)
     app.router.add_get("/metrics", metrics)
     app.router.add_post("/v1/chat/completions", chat_completions)
     app.router.add_post("/v1/guard/input", guard_input)
+    app.router.add_post("/v1/guard/indirect", guard_indirect)
     app.router.add_post("/v1/guard/output", guard_output)
     app.router.add_post("/v1/guard/tool", guard_tool)
+    app.router.add_post("/v1/demo/simulate", demo_simulate)
 
     return app
 
 
 if __name__ == "__main__":
-    host = os.environ.get("PROMPTSHIELD_HOST", "127.0.0.1")
-    port = int(os.environ.get("PROMPTSHIELD_PORT", "8080"))
+    default_host = "0.0.0.0" if (os.environ.get("PORT") or os.environ.get("RENDER")) else "127.0.0.1"
+    host = os.environ.get("PROMPTSHIELD_HOST", default_host)
+    port = int(os.environ.get("PORT") or os.environ.get("PROMPTSHIELD_PORT") or "8080")
     web.run_app(create_aiohttp_app(), host=host, port=port)

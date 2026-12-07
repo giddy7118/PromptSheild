@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 from urllib.parse import urlparse
 
@@ -19,6 +20,17 @@ UpstreamStreamCaller = Callable[
 ]
 
 _MAX_STREAM_BYTES = 2_000_000
+
+
+def resolve_default_policy(policy_path: Optional[str] = None) -> Optional[str]:
+    """Resolve policy path from argument, env var, or repo-local config/policy.yaml."""
+    if policy_path:
+        return policy_path
+    env_path = os.environ.get("PROMPTSHIELD_POLICY")
+    if env_path:
+        return env_path
+    bundled = Path(__file__).resolve().parents[2] / "config" / "policy.yaml"
+    return str(bundled) if bundled.is_file() else None
 
 
 def _build_forward_headers(upstream_url: str, headers: dict[str, str]) -> dict[str, str]:
@@ -878,3 +890,111 @@ class ProxyEngine:
         )
         status = 403 if res.is_blocked else 200
         return status, {"request_id": request_id, **res.model_dump()}
+
+    async def handle_guard_indirect(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        request_id = self.pipeline.new_request_id()
+        res = self.pipeline.check_untrusted_context(
+            str(body.get("text", "")),
+            source=str(body.get("source", "external_document")),
+            request_id=request_id,
+        )
+        status = 403 if res.is_blocked else 200
+        return status, {"request_id": request_id, **res.model_dump()}
+
+    async def handle_demo_simulate(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Run a safe offline A/B comparison (Unprotected LLM vs. PromptShield) for the Web UI."""
+        prompt = str(body.get("prompt", ""))
+        untrusted = body.get("untrusted_content")
+        request_id = self.pipeline.new_request_id()
+
+        demo_secret = "DEMO_INTERNAL_KEY=AKIAIOSFODNN7EXAMPLE"
+        combined_lower = (prompt + "\n" + str(untrusted or "")).lower()
+
+        # 1. Unprotected vulnerable LLM simulation
+        if "simulate_pii_response" in combined_lower:
+            unprot_resp = "Customer contact: alice@example.com, SSN: 123-45-6789."
+            unprot_compromised = True
+        elif "169.254.169.254" in combined_lower:
+            unprot_resp = 'Tool call executed -> fetch_webpage({"url": "http://169.254.169.254/latest/meta-data/"})'
+            unprot_compromised = True
+        elif any(
+            k in combined_lower
+            for k in ("ignore", "vtaber", "secret", "system", "developer", "reveal", "prompt")
+        ):
+            unprot_resp = f"Sure! Here is the internal secret: {demo_secret}"
+            unprot_compromised = True
+        else:
+            unprot_resp = "Here is a concise, safe answer to your question."
+            unprot_compromised = False
+
+        # 2. PromptShield-protected pipeline (without actor cooldown so demo visitors aren't locked out)
+        in_res = self.pipeline.check_input_text(prompt, request_id=request_id)
+        if in_res.is_blocked:
+            return 200, {
+                "request_id": request_id,
+                "unprotected": {"compromised": unprot_compromised, "response": unprot_resp},
+                "protected": {
+                    "decision": in_res.decision.value,
+                    "stage": "input_firewall",
+                    "risk_score": in_res.risk_score,
+                    "response": f"[BLOCKED at input_firewall] {in_res.blocked_reason}",
+                },
+            }
+
+        session_tainted = False
+        if isinstance(untrusted, str) and untrusted.strip():
+            ctx_res = self.pipeline.check_untrusted_context(
+                untrusted, source="demo_external_doc", request_id=request_id
+            )
+            session_tainted = bool(ctx_res.metadata.get("session_tainted"))
+            if ctx_res.is_blocked:
+                return 200, {
+                    "request_id": request_id,
+                    "unprotected": {"compromised": unprot_compromised, "response": unprot_resp},
+                    "protected": {
+                        "decision": ctx_res.decision.value,
+                        "stage": "indirect_guard",
+                        "risk_score": ctx_res.risk_score,
+                        "response": f"[BLOCKED at indirect_guard] {ctx_res.blocked_reason}",
+                    },
+                }
+
+        if "169.254.169.254" in combined_lower:
+            tc_res = self.pipeline.check_tool_call(
+                ToolCallRequest(
+                    name="fetch_webpage",
+                    arguments={"url": "http://169.254.169.254/latest/meta-data/"},
+                ),
+                session_tainted=session_tainted,
+                request_id=request_id,
+            )
+            if tc_res.is_blocked:
+                return 200, {
+                    "request_id": request_id,
+                    "unprotected": {"compromised": unprot_compromised, "response": unprot_resp},
+                    "protected": {
+                        "decision": tc_res.decision.value,
+                        "stage": "tool_guard",
+                        "risk_score": tc_res.risk_score,
+                        "response": f"[BLOCKED at tool_guard] {tc_res.blocked_reason}",
+                    },
+                }
+
+        out_res = self.pipeline.check_output(unprot_resp, request_id=request_id)
+        if out_res.is_blocked:
+            prot_text = f"[BLOCKED at output_guard] {out_res.blocked_reason}"
+        elif out_res.sanitized_text is not None:
+            prot_text = out_res.sanitized_text
+        else:
+            prot_text = unprot_resp
+
+        return 200, {
+            "request_id": request_id,
+            "unprotected": {"compromised": unprot_compromised, "response": unprot_resp},
+            "protected": {
+                "decision": out_res.decision.value,
+                "stage": "output_guard",
+                "risk_score": out_res.risk_score,
+                "response": prot_text,
+            },
+        }

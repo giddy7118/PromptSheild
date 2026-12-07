@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any, Optional
 
 from promptshield.pipeline import SecurityPipeline
-from promptshield.proxy.core import ProxyEngine, UpstreamCaller, UpstreamStreamCaller
+from promptshield.proxy.core import (
+    ProxyEngine,
+    UpstreamCaller,
+    UpstreamStreamCaller,
+    resolve_default_policy,
+)
+from promptshield.proxy.dashboard import DASHBOARD_HTML
 
 try:
     from fastapi import FastAPI, Request
-    from fastapi.responses import JSONResponse, Response
+    from fastapi.responses import HTMLResponse, JSONResponse, Response
 
     _FASTAPI_IMPORT_ERROR: Optional[ImportError] = None
 except ImportError as exc:
     FastAPI = Any  # type: ignore[assignment,misc]
     Request = Any  # type: ignore[assignment,misc]
+    HTMLResponse = Any  # type: ignore[assignment,misc]
     JSONResponse = Any  # type: ignore[assignment,misc]
     Response = Any  # type: ignore[assignment,misc]
     _FASTAPI_IMPORT_ERROR = exc
@@ -29,14 +35,14 @@ def create_fastapi_app(
     upstream_stream_caller: Optional[UpstreamStreamCaller] = None,
     trust_actor_headers: bool = False,
 ) -> Any:
-    """Create a FastAPI application exposing PromptShield proxy & sidecar endpoints."""
+    """Create a FastAPI application exposing PromptShield proxy, dashboard & sidecar endpoints."""
     if _FASTAPI_IMPORT_ERROR is not None:
         raise ImportError(
             "FastAPI dependencies are not installed. Install them with: "
             "pip install -e '.[server]' (or use promptshield.proxy.aiohttp_app)."
         ) from _FASTAPI_IMPORT_ERROR
 
-    resolved_policy = policy_path or os.environ.get("PROMPTSHIELD_POLICY")
+    resolved_policy = resolve_default_policy(policy_path)
     pipeline = SecurityPipeline(resolved_policy)
     engine = ProxyEngine(
         pipeline,
@@ -57,6 +63,10 @@ def create_fastapi_app(
 
     def _peer_ip(request: Request) -> Optional[str]:
         return request.client.host if request.client else None
+
+    @app.get("/", response_class=HTMLResponse)
+    async def dashboard() -> HTMLResponse:
+        return HTMLResponse(content=DASHBOARD_HTML)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -104,6 +114,17 @@ def create_fastapi_app(
         )
         return JSONResponse(status_code=status, content=payload)
 
+    @app.post("/v1/guard/indirect")
+    async def guard_indirect(request: Request) -> JSONResponse:
+        body = await _read_json(request)
+        if body is None:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+            )
+        status, payload = await engine.handle_guard_indirect(body)
+        return JSONResponse(status_code=status, content=payload)
+
     @app.post("/v1/guard/output")
     async def guard_output(request: Request) -> JSONResponse:
         body = await _read_json(request)
@@ -124,6 +145,17 @@ def create_fastapi_app(
                 content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
             )
         status, payload = await engine.handle_guard_tool(body)
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.post("/v1/demo/simulate")
+    async def demo_simulate(request: Request) -> JSONResponse:
+        body = await _read_json(request)
+        if body is None:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+            )
+        status, payload = await engine.handle_demo_simulate(body)
         return JSONResponse(status_code=status, content=payload)
 
     return app

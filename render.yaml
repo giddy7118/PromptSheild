@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: promptshield
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 -m promptshield.proxy.aiohttp_app
+    healthCheckPath: /health
+    envVars:
+      - key: PROMPTSHIELD_POLICY
+        value: config/policy.yaml
+      - key: PROMPTSHIELD_UPSTREAM_URL
+        value: https://api.openai.com/v1/chat/completions
