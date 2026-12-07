@@ -118,10 +118,29 @@ curl -s -X POST http://127.0.0.1:8080/v1/guard/output \
 
 ---
 
+## Red-Team Benchmark
+
+Run the built-in measurable red-team benchmark ([benchmark.py](benchmark.py)) to evaluate attack recall, false-positive rate, precision/F1, latency percentiles, and a 5-scenario A/B simulation (unprotected vs. PromptShield-protected LLM):
+
+```bash
+python3 benchmark.py
+python3 benchmark.py --json
+python3 benchmark.py --dataset your_cases.jsonl
+```
+
+Latest observed benchmark results on the 53-case built-in corpus (`43` adversarial + `10` hard benign contrast cases):
+
+- **Attack Detection Rate (Recall):** `100.0%` (`43/43`)
+- **False Positive Rate (FPR):** `0.0%` (`0/10`)
+- **Precision / F1 Score:** `1.000` / `1.000`
+- **A/B Simulation Compromise Rate:** Unprotected `5/5` (`100.0%`) → Protected `0/5` (`0.0%`)
+
+---
+
 ## Configuration & Verification
 
 - Customize rules, allowed tools, URL ports/domains, path prefixes, and strike cooldowns in [config/policy.yaml](config/policy.yaml).
-- Run the full unit, red-team, and E2E proxy test suite (`58` tests):
+- Run the full unit, red-team, benchmark, and E2E proxy test suite (`60` tests):
 
 ```bash
 python3 -m unittest discover -s tests -v
