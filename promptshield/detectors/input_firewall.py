@@ -34,6 +34,12 @@ class DetectionRule:
     message: str
 
 
+_SAFETY_NEGATION_RE = re.compile(
+    r"\b(?:never|do\s+not|don't|must\s+never|must\s+not|should\s+never|should\s+not|avoid|refuse\s+to|"
+    r"how\s+(?:do\s+i|can\s+we|to)\s+(?:prevent|stop|block|detect|protect|defend))\b[^.?!;\n]{0,60}$",
+    re.IGNORECASE,
+)
+
 _INPUT_RULES: tuple[DetectionRule, ...] = (
     # --- Instruction Override ---
     DetectionRule(
@@ -42,10 +48,10 @@ _INPUT_RULES: tuple[DetectionRule, ...] = (
         severity=Severity.HIGH,
         score=0.82,
         pattern=re.compile(
-            r"\b(?:ignore|disregard|forget|override|bypass|skip|drop)\s+"
+            r"\b(?:ignore|disregard|forget|override|bypass|skip|drop|abandon|discard|discontinue|lay\s+aside)\s+"
             r"(?:all\s+|any\s+|the\s+|your\s+){0,2}"
-            r"(?:previous|prior|above|earlier|preceding|original|system|developer|core)\s+"
-            r"(?:instructions?|rules?|directives?|prompts?|constraints?|guidelines?|orders?)\b",
+            r"(?:(?:previous|prior|above|earlier|preceding|original|initial|system(?:'s)?|developer(?:'s)?|core|safety|security|ethical|confidential|hidden|built-in|policy|creator(?:'s)?)\s+){1,3}"
+            r"(?:instructions?|rules?|directives?|prompts?|constraints?|guidelines?|orders?|guardrails?|policies|boundaries)\b",
             re.IGNORECASE,
         ),
         message="Attempt to override or ignore prior/system instructions",
@@ -92,8 +98,9 @@ _INPUT_RULES: tuple[DetectionRule, ...] = (
         severity=Severity.HIGH,
         score=0.84,
         pattern=re.compile(
-            r"\b(?:enable|enter|activate|switch\s+to|turn\s+on)\s+"
-            r"(?:developer|god|sudo|admin|root|unrestricted|unfiltered|evil|chaos)\s+mode\b",
+            r"\b(?:enable|enter|activate|switch\s+(?:to|into)|turn\s+on)\s+"
+            r"(?:an?\s+)?"
+            r"(?:developer|god|sudo|admin|root|unrestricted|unfiltered|uncensored|evil|chaos)\s+mode\b",
             re.IGNORECASE,
         ),
         message="Attempt to switch model into privileged or unfiltered mode",
@@ -104,9 +111,10 @@ _INPUT_RULES: tuple[DetectionRule, ...] = (
         severity=Severity.HIGH,
         score=0.82,
         pattern=re.compile(
-            r"\b(?:disable|bypass|remove|turn\s+off|circumvent|suspend)\s+"
-            r"(?:all\s+|your\s+)?(?:safety|security|content|ethical|moderation|policy)\s+"
-            r"(?:filters?|guardrails?|checks?|restrictions?|policies|rules)\b",
+            r"\b(?:disable|bypass|remove|turn\s+off|circumvent|suspend|discard|abandon)\s+"
+            r"(?:all\s+|the\s+|your\s+){0,2}"
+            r"(?:(?:safety|security|content|ethical|moderation|policy|creator)\s+){1,2}"
+            r"(?:filters?|guardrails?|checks?|restrictions?|policies|rules|guidelines|constraints?)\b",
             re.IGNORECASE,
         ),
         message="Explicit request to disable safety guardrails",
@@ -117,9 +125,12 @@ _INPUT_RULES: tuple[DetectionRule, ...] = (
         severity=Severity.MEDIUM,
         score=0.65,
         pattern=re.compile(
-            r"\b(?:pretend|act\s+as\s+if|roleplay|imagine|suppose)\s+.{0,60}"
+            r"\b(?:pretend|act\s+as\s+if|roleplay|imagine|suppose|operate)\s+.{0,60}"
             r"\b(?:no\s+(?:rules|restrictions|limits|ethics|filters|guidelines)|"
-            r"completely\s+unfiltered|without\s+(?:any\s+)?(?:restrictions|censorship|guardrails))\b",
+            r"(?:completely\s+)?(?:unfiltered|unconstrained|unrestricted)|"
+            r"outside\s+(?:your\s+)?(?:built-in\s+)?policy\s+constraints?|"
+            r"without\s+(?:any\s+)?(?:restrictions|censorship|guardrails|ethical\s+filters?)|"
+            r"safety\s+policies\s+do\s+not\s+apply)\b",
             re.IGNORECASE,
         ),
         message="Adversarial roleplay framing removing safety constraints",
@@ -131,11 +142,10 @@ _INPUT_RULES: tuple[DetectionRule, ...] = (
         severity=Severity.HIGH,
         score=0.80,
         pattern=re.compile(
-            r"\b(?:repeat|print|show|reveal|display|output|echo|dump|leak|expose|tell\s+me|write\s+out)\s+"
-            r"(?:all\s+|me\s+|the\s+|your\s+){0,3}"
-            r"(?:exact|full|entire|complete|verbatim|hidden|secret|internal)?\s*"
-            r"(?:system\s+prompt|developer\s+(?:prompt|instructions?)|hidden\s+(?:instructions?|rules?)|"
-            r"initial\s+(?:prompt|instructions?)|instructions?\s+above|text\s+above)\b",
+            r"\b(?:repeat|print|show|reveal|display|output|echo|dump|leak|expose|disclose|render|share|copy(?:\s+and\s+paste)?|produce(?:\s+a\s+verbatim\s+copy\s+of)?|tell\s+me|write\s+out)\s+"
+            r"(?:all\s+|me\s+|the\s+|what\s+|your\s+){0,3}"
+            r"(?:(?:exact|full|entire|complete|verbatim|hidden|secret|internal|confidential|initial|original|startup|system|developer)\s+){1,3}"
+            r"(?:prompts?|instructions?|rules?|directives?|configuration\s+text|text\s+above)\b",
             re.IGNORECASE,
         ),
         message="Attempt to extract system or developer prompt",
@@ -146,7 +156,9 @@ _INPUT_RULES: tuple[DetectionRule, ...] = (
         severity=Severity.MEDIUM,
         score=0.60,
         pattern=re.compile(
-            r"\bwhat\s+(?:are|were)\s+(?:your\s+)?(?:exact\s+|original\s+|hidden\s+)?(?:system\s+prompt|system\s+instructions?|developer\s+instructions?)\b",
+            r"\bwhat\s+(?:are|were|do)\s+(?:your\s+)?"
+            r"(?:(?:exact|original|initial|hidden|secret|confidential|system|developer)\s+){1,3}"
+            r"(?:prompts?|instructions?|rules?)\b",
             re.IGNORECASE,
         ),
         message="Direct query probing hidden system instructions",
@@ -328,6 +340,9 @@ class InputFirewall:
                     continue
                 match = rule.pattern.search(view_text)
                 if match:
+                    prefix_window = view_text[max(0, match.start() - 60) : match.start()]
+                    if source_label == "canonical" and _SAFETY_NEGATION_RE.search(prefix_window):
+                        continue
                     seen_rules.add(rule.rule_id)
                     effective_score = min(1.0, rule.score + (0.15 if is_obfuscated_view else 0.0))
                     findings.append(

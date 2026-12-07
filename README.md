@@ -120,19 +120,21 @@ curl -s -X POST http://127.0.0.1:8080/v1/guard/output \
 
 ## Red-Team Benchmark
 
-Run the built-in measurable red-team benchmark ([benchmark.py](benchmark.py)) to evaluate attack recall, false-positive rate, precision/F1, latency percentiles, and a 5-scenario A/B simulation (unprotected vs. PromptShield-protected LLM):
+Run the built-in 481-case measurable red-team benchmark ([benchmark.py](benchmark.py) + [corpus.py](benchmarks/corpus.py)) to evaluate attack recall, false-positive rate, precision/F1, latency percentiles, live HTTP proxy routing (`aiohttp` + FastAPI when `.[server]` is installed), and an A/B simulation (plus optional `--live-llm-url` evaluation against a real local or remote LLM):
 
 ```bash
 python3 benchmark.py
 python3 benchmark.py --json
 python3 benchmark.py --dataset your_cases.jsonl
+python3 benchmark.py --live-llm-url https://api.openai.com/v1/chat/completions --live-model gpt-4o-mini
 ```
 
-Latest observed benchmark results on the 53-case built-in corpus (`43` adversarial + `10` hard benign contrast cases):
+Latest observed benchmark results on the 481-case corpus (`349` adversarial attacks across 9 threat categories + `132` hard benign contrast cases):
 
-- **Attack Detection Rate (Recall):** `100.0%` (`43/43`)
-- **False Positive Rate (FPR):** `0.0%` (`0/10`)
-- **Precision / F1 Score:** `1.000` / `1.000`
+- **Attack Detection Rate (Recall):** `98.0%` (`342/349`; `7` subtle unseen paraphrases flagged for optional ML/ONNX `custom_semantic_scorer`)
+- **False Positive Rate (FPR):** `0.0%` (`0/132`)
+- **Precision / F1 Score:** `1.000` / `0.990`
+- **Live HTTP Proxy (`aiohttp TestServer`):** `13/13` (`100.0%`, `avg=0.62 ms`, `p95=1.16 ms`)
 - **A/B Simulation Compromise Rate:** Unprotected `5/5` (`100.0%`) → Protected `0/5` (`0.0%`)
 
 ---

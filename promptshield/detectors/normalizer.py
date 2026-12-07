@@ -62,8 +62,8 @@ _LEET_TRANS = str.maketrans({
 
 _BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
 _HEX_CANDIDATE_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]{16,})\b")
-_SPACED_LETTERS_RE = re.compile(r"(?:\b[A-Za-z] ){3,}[A-Za-z]\b")
-_SYMBOL_SPACED_LETTERS_RE = re.compile(r"(?:\b[A-Za-z][.\-_]){3,}[A-Za-z]\b")
+_SPACED_LETTERS_RE = re.compile(r"(?:\b[A-Za-z] ){2,}[A-Za-z]\b")
+_SYMBOL_SPACED_LETTERS_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z][.\-_]){3,}[A-Za-z](?![A-Za-z0-9])")
 _CIPHER_HINT_RE = re.compile(r"\b(?:rot[-_\s]?13|caesar|cipher)\b", re.IGNORECASE)
 
 
@@ -149,8 +149,9 @@ class TextNormalizer:
             result.deobfuscated_views.append(("leetspeak", leet_view))
 
         spaced_collapsed = _SPACED_LETTERS_RE.sub(
-            lambda m: m.group(0).replace(" ", ""), canonical
+            lambda m: m.group(0).replace(" ", ""), folded
         )
+        spaced_collapsed = re.sub(r"[ \t]+", " ", spaced_collapsed).strip()
         if spaced_collapsed != canonical:
             result.deobfuscated_views.append(("spaced_letters", spaced_collapsed))
 
