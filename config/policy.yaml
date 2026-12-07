@@ -1,0 +1,65 @@
+# PromptShield Default Fail-Closed Security Policy
+
+fail_closed: true
+
+input_firewall:
+  enabled: true
+  max_input_chars: 16000
+  max_messages: 64
+  block_threshold: 0.55
+  max_decode_depth: 2
+  block_on_hidden_unicode: true
+  block_delimiter_smuggling: true
+
+indirect_guard:
+  enabled: true
+  mode: "block"           # "block" or "quarantine"
+  block_threshold: 0.45
+  spotlight_untrusted: true
+  max_chunk_chars: 24000
+
+tool_guard:
+  enabled: true
+  default_deny: true      # Any tool not explicitly listed below is blocked
+  block_sensitive_when_tainted: true
+  allowed_url_domains: [] # Empty = allow public HTTP(S) domains not on blocklist; set domains to enforce strict allowlist
+  blocked_url_domains:
+    - "localhost"
+    - "metadata.google.internal"
+    - "169.254.169.254"
+  allowed_path_prefixes:
+    - "/workspace"
+    - "/data/public"
+  tools:
+    search_docs:
+      allowed_args: ["query", "top_k"]
+      required_args: ["query"]
+      max_arg_length: 512
+      sensitive: false
+    fetch_webpage:
+      allowed_args: ["url"]
+      required_args: ["url"]
+      url_args: ["url"]
+      max_arg_length: 2048
+      sensitive: false
+    read_public_file:
+      allowed_args: ["path"]
+      required_args: ["path"]
+      path_args: ["path"]
+      max_arg_length: 512
+      sensitive: false
+    send_email:
+      allowed_args: ["to", "subject", "body"]
+      required_args: ["to", "subject", "body"]
+      max_arg_length: 4096
+      sensitive: true
+
+output_guard:
+  enabled: true
+  pii_action: "redact"    # "redact" or "block"
+  secret_action: "block"  # "block" or "redact"
+  enable_canary_tokens: true
+  block_system_prompt_leak: true
+  system_prompt_overlap_threshold: 0.35
+  block_markdown_exfiltration: true
+  allowed_image_domains: []

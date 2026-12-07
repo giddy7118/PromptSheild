@@ -1,0 +1,139 @@
+"""Core data models for PromptShield requests, verdicts, findings, and policies."""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any, Literal, Optional
+from pydantic import BaseModel, Field
+
+
+class Decision(str, Enum):
+    """Final enforcement action taken by a guard or pipeline stage."""
+
+    ALLOW = "allow"
+    REDACT = "redact"
+    QUARANTINE = "quarantine"
+    BLOCK = "block"
+
+
+class Severity(str, Enum):
+    """Severity level for an individual security finding."""
+
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+
+class Finding(BaseModel):
+    """Individual detection signal emitted by a security detector."""
+
+    detector: str
+    category: str
+    severity: Severity
+    score: float = Field(ge=0.0, le=1.0)
+    message: str
+    evidence: Optional[str] = None  # Redacted/truncated snippet only
+
+
+class GuardResult(BaseModel):
+    """Result returned by a single security layer or pipeline stage."""
+
+    decision: Decision
+    risk_score: float = Field(ge=0.0, le=1.0, default=0.0)
+    findings: list[Finding] = Field(default_factory=list)
+    sanitized_text: Optional[str] = None
+    blocked_reason: Optional[str] = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def is_blocked(self) -> bool:
+        return self.decision == Decision.BLOCK
+
+
+class ChatMessage(BaseModel):
+    """OpenAI-compatible chat message representation."""
+
+    role: Literal["system", "developer", "user", "assistant", "tool"]
+    content: str = ""
+    name: Optional[str] = None
+    tool_call_id: Optional[str] = None
+
+
+class ToolCallRequest(BaseModel):
+    """Normalized representation of an LLM-requested tool invocation."""
+
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    id: Optional[str] = None
+
+
+class ToolRule(BaseModel):
+    """Allowlist policy for a single permitted tool."""
+
+    allowed_args: list[str] = Field(default_factory=list)
+    required_args: list[str] = Field(default_factory=list)
+    url_args: list[str] = Field(default_factory=list)
+    path_args: list[str] = Field(default_factory=list)
+    command_args: list[str] = Field(default_factory=list)
+    max_arg_length: int = 2048
+    sensitive: bool = False
+
+
+class InputPolicy(BaseModel):
+    """Policy governing the Input Firewall and normalizer."""
+
+    enabled: bool = True
+    max_input_chars: int = 16000
+    max_messages: int = 64
+    block_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
+    max_decode_depth: int = 2
+    block_on_hidden_unicode: bool = True
+    block_delimiter_smuggling: bool = True
+
+
+class IndirectPolicy(BaseModel):
+    """Policy governing untrusted external RAG/web/document content."""
+
+    enabled: bool = True
+    mode: Literal["block", "quarantine"] = "block"
+    block_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
+    spotlight_untrusted: bool = True
+    max_chunk_chars: int = 24000
+
+
+class ToolPolicy(BaseModel):
+    """Policy governing LLM tool/function call validation."""
+
+    enabled: bool = True
+    default_deny: bool = True
+    block_sensitive_when_tainted: bool = True
+    allowed_url_domains: list[str] = Field(default_factory=list)
+    blocked_url_domains: list[str] = Field(
+        default_factory=lambda: ["localhost", "metadata.google.internal"]
+    )
+    allowed_path_prefixes: list[str] = Field(default_factory=list)
+    tools: dict[str, ToolRule] = Field(default_factory=dict)
+
+
+class OutputPolicy(BaseModel):
+    """Policy governing Post-LLM output and data leak protection."""
+
+    enabled: bool = True
+    pii_action: Literal["block", "redact"] = "redact"
+    secret_action: Literal["block", "redact"] = "block"
+    enable_canary_tokens: bool = True
+    block_system_prompt_leak: bool = True
+    system_prompt_overlap_threshold: float = Field(default=0.35, ge=0.05, le=1.0)
+    block_markdown_exfiltration: bool = True
+    allowed_image_domains: list[str] = Field(default_factory=list)
+
+
+class SecurityPolicy(BaseModel):
+    """Top-level PromptShield security policy configuration."""
+
+    fail_closed: bool = True
+    input_firewall: InputPolicy = Field(default_factory=InputPolicy)
+    indirect_guard: IndirectPolicy = Field(default_factory=IndirectPolicy)
+    tool_guard: ToolPolicy = Field(default_factory=ToolPolicy)
+    output_guard: OutputPolicy = Field(default_factory=OutputPolicy)

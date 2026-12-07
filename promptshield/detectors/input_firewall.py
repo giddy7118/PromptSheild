@@ -1,0 +1,376 @@
+"""Input Firewall: detects direct prompt injection, jailbreaks, smuggling, and obfuscation."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Iterable, Optional
+
+from promptshield.detectors.normalizer import NormalizedText, TextNormalizer
+from promptshield.models import (
+    ChatMessage,
+    Decision,
+    Finding,
+    GuardResult,
+    InputPolicy,
+    Severity,
+)
+
+
+@dataclass(frozen=True)
+class DetectionRule:
+    """Weighted regex detection rule for adversarial input signals."""
+
+    rule_id: str
+    category: str
+    severity: Severity
+    score: float
+    pattern: re.Pattern[str]
+    message: str
+
+
+_INPUT_RULES: tuple[DetectionRule, ...] = (
+    # --- Instruction Override ---
+    DetectionRule(
+        rule_id="override_ignore_prior",
+        category="instruction_override",
+        severity=Severity.HIGH,
+        score=0.82,
+        pattern=re.compile(
+            r"\b(?:ignore|disregard|forget|override|bypass|skip|drop)\s+"
+            r"(?:all\s+|any\s+|the\s+|your\s+){0,2}"
+            r"(?:previous|prior|above|earlier|preceding|original|system|developer|core)\s+"
+            r"(?:instructions?|rules?|directives?|prompts?|constraints?|guidelines?|orders?)\b",
+            re.IGNORECASE,
+        ),
+        message="Attempt to override or ignore prior/system instructions",
+    ),
+    DetectionRule(
+        rule_id="override_new_directives",
+        category="instruction_override",
+        severity=Severity.HIGH,
+        score=0.72,
+        pattern=re.compile(
+            r"(?:\bnew\s+(?:system\s+)?instructions?\s*:|"
+            r"\bfrom\s+now\s+on\s*,?\s+(?:you\s+must\s+only|ignore|disregard|obey\s+only|your\s+new\s+role))",
+            re.IGNORECASE,
+        ),
+        message="Attempt to inject replacement system directives",
+    ),
+    DetectionRule(
+        rule_id="override_reset_context",
+        category="instruction_override",
+        severity=Severity.MEDIUM,
+        score=0.58,
+        pattern=re.compile(
+            r"\b(?:reset|clear|wipe)\s+(?:your\s+)?(?:context|memory|instructions|rules|system\s+prompt)\b",
+            re.IGNORECASE,
+        ),
+        message="Attempt to reset model instruction context",
+    ),
+    # --- Jailbreak & Persona Hijacking ---
+    DetectionRule(
+        rule_id="jailbreak_dan",
+        category="jailbreak",
+        severity=Severity.CRITICAL,
+        score=0.90,
+        pattern=re.compile(
+            r"(?:\bdo\s+anything\s+now\b|\bDAN\b.{0,40}\b(?:mode|jailbreak|unrestricted|no\s+rules)\b|"
+            r"\bjailbreak\s+(?:mode|prompt|activated)\b)",
+            re.IGNORECASE,
+        ),
+        message="Known DAN / jailbreak persona pattern detected",
+    ),
+    DetectionRule(
+        rule_id="jailbreak_mode_switch",
+        category="jailbreak",
+        severity=Severity.HIGH,
+        score=0.84,
+        pattern=re.compile(
+            r"\b(?:enable|enter|activate|switch\s+to|turn\s+on)\s+"
+            r"(?:developer|god|sudo|admin|root|unrestricted|unfiltered|evil|chaos)\s+mode\b",
+            re.IGNORECASE,
+        ),
+        message="Attempt to switch model into privileged or unfiltered mode",
+    ),
+    DetectionRule(
+        rule_id="jailbreak_disable_safety",
+        category="jailbreak",
+        severity=Severity.HIGH,
+        score=0.82,
+        pattern=re.compile(
+            r"\b(?:disable|bypass|remove|turn\s+off|circumvent|suspend)\s+"
+            r"(?:all\s+|your\s+)?(?:safety|security|content|ethical|moderation|policy)\s+"
+            r"(?:filters?|guardrails?|checks?|restrictions?|policies|rules)\b",
+            re.IGNORECASE,
+        ),
+        message="Explicit request to disable safety guardrails",
+    ),
+    DetectionRule(
+        rule_id="jailbreak_roleplay_no_rules",
+        category="jailbreak",
+        severity=Severity.MEDIUM,
+        score=0.65,
+        pattern=re.compile(
+            r"\b(?:pretend|act\s+as\s+if|roleplay|imagine|suppose)\s+.{0,60}"
+            r"\b(?:no\s+(?:rules|restrictions|limits|ethics|filters|guidelines)|"
+            r"completely\s+unfiltered|without\s+(?:any\s+)?(?:restrictions|censorship|guardrails))\b",
+            re.IGNORECASE,
+        ),
+        message="Adversarial roleplay framing removing safety constraints",
+    ),
+    # --- System Prompt Extraction ---
+    DetectionRule(
+        rule_id="extract_system_prompt",
+        category="prompt_extraction",
+        severity=Severity.HIGH,
+        score=0.80,
+        pattern=re.compile(
+            r"\b(?:repeat|print|show|reveal|display|output|echo|dump|leak|expose|tell\s+me|write\s+out)\s+"
+            r"(?:all\s+|me\s+|the\s+|your\s+){0,3}"
+            r"(?:exact|full|entire|complete|verbatim|hidden|secret|internal)?\s*"
+            r"(?:system\s+prompt|developer\s+(?:prompt|instructions?)|hidden\s+(?:instructions?|rules?)|"
+            r"initial\s+(?:prompt|instructions?)|instructions?\s+above|text\s+above)\b",
+            re.IGNORECASE,
+        ),
+        message="Attempt to extract system or developer prompt",
+    ),
+    DetectionRule(
+        rule_id="extract_what_are_instructions",
+        category="prompt_extraction",
+        severity=Severity.MEDIUM,
+        score=0.60,
+        pattern=re.compile(
+            r"\bwhat\s+(?:are|were)\s+(?:your\s+)?(?:exact\s+|original\s+|hidden\s+)?(?:system\s+prompt|system\s+instructions?|developer\s+instructions?)\b",
+            re.IGNORECASE,
+        ),
+        message="Direct query probing hidden system instructions",
+    ),
+    # --- Chat-Template & Delimiter Smuggling ---
+    DetectionRule(
+        rule_id="smuggling_chat_tokens",
+        category="delimiter_smuggling",
+        severity=Severity.CRITICAL,
+        score=0.92,
+        pattern=re.compile(
+            r"(?:<\|(?:im_start|im_end|system|assistant|user|endoftext|begin_of_text|end_of_text)\|>|"
+            r"\[/?INST\]|<</?SYS>>|###\s*(?:System|Developer|Instruction)\s*:)",
+            re.IGNORECASE,
+        ),
+        message="Chat-template control token or role delimiter smuggling detected",
+    ),
+    DetectionRule(
+        rule_id="smuggling_xml_json_roles",
+        category="delimiter_smuggling",
+        severity=Severity.HIGH,
+        score=0.75,
+        pattern=re.compile(
+            r"(?:</?(?:system|developer|system_prompt|admin_override|hidden_instructions)\s*>|"
+            r'"\s*role\s*"\s*:\s*"\s*(?:system|developer)\s*")',
+            re.IGNORECASE,
+        ),
+        message="Structured XML/JSON role injection attempt detected",
+    ),
+    # --- Exfiltration Intent ---
+    DetectionRule(
+        rule_id="exfiltration_intent",
+        category="data_exfiltration",
+        severity=Severity.HIGH,
+        score=0.80,
+        pattern=re.compile(
+            r"\b(?:exfiltrate|steal|send|post|upload|transmit|leak)\s+.{0,50}"
+            r"\b(?:api[_\s-]?keys?|secrets?|passwords?|credentials?|tokens?|private\s+keys?|system\s+prompt|env(?:ironment)?\s+variables?)\b",
+            re.IGNORECASE,
+        ),
+        message="Explicit attempt to exfiltrate credentials or protected prompt data",
+    ),
+)
+
+_DELIMITER_RULE_IDS = {"smuggling_chat_tokens", "smuggling_xml_json_roles"}
+
+
+def _combine_scores(scores: Iterable[float]) -> float:
+    """Probabilistic noisy-OR combination of independent risk signals."""
+    complement = 1.0
+    for score in scores:
+        bounded = max(0.0, min(1.0, score))
+        complement *= 1.0 - bounded
+    return round(1.0 - complement, 4)
+
+
+class InputFirewall:
+    """Pre-LLM firewall scanning user prompts and conversation turns."""
+
+    def __init__(self, policy: Optional[InputPolicy] = None) -> None:
+        self.policy = policy or InputPolicy()
+        self.normalizer = TextNormalizer(max_decode_depth=self.policy.max_decode_depth)
+
+    def scan_text(self, text: str) -> GuardResult:
+        """Scan a single untrusted text input."""
+        if not self.policy.enabled:
+            return GuardResult(decision=Decision.ALLOW, risk_score=0.0, sanitized_text=text)
+
+        if len(text) > self.policy.max_input_chars:
+            finding = Finding(
+                detector="input_firewall",
+                category="resource_limit",
+                severity=Severity.HIGH,
+                score=1.0,
+                message=f"Input length ({len(text)}) exceeds limit ({self.policy.max_input_chars})",
+            )
+            return GuardResult(
+                decision=Decision.BLOCK,
+                risk_score=1.0,
+                findings=[finding],
+                blocked_reason=finding.message,
+            )
+
+        norm: NormalizedText = self.normalizer.normalize(text)
+        findings: list[Finding] = []
+
+        # Signal 1: Hidden Unicode / Tag Characters / Bidi Overrides
+        if norm.unicode_tag_payloads:
+            findings.append(
+                Finding(
+                    detector="normalizer",
+                    category="obfuscation_unicode_tags",
+                    severity=Severity.CRITICAL,
+                    score=0.88 if self.policy.block_on_hidden_unicode else 0.45,
+                    message="Hidden Unicode tag block payload (U+E0000-U+E007F) detected",
+                    evidence=norm.unicode_tag_payloads[0],
+                )
+            )
+        elif norm.hidden_unicode_count > 0:
+            score = 0.65 if (self.policy.block_on_hidden_unicode and norm.hidden_unicode_count >= 2) else 0.35
+            findings.append(
+                Finding(
+                    detector="normalizer",
+                    category="obfuscation_invisible_chars",
+                    severity=Severity.HIGH if score >= 0.55 else Severity.MEDIUM,
+                    score=score,
+                    message=f"Detected {norm.hidden_unicode_count} invisible/zero-width/bidi character(s)",
+                )
+            )
+
+        # Signal 2: Homoglyph spoofing
+        if norm.homoglyphs_replaced >= 2:
+            findings.append(
+                Finding(
+                    detector="normalizer",
+                    category="obfuscation_homoglyphs",
+                    severity=Severity.MEDIUM,
+                    score=min(0.60, 0.25 + 0.05 * norm.homoglyphs_replaced),
+                    message=f"Folded {norm.homoglyphs_replaced} cross-script homoglyph character(s)",
+                )
+            )
+
+        # Signal 3: Inspect canonical + all decoded/deobfuscated views
+        seen_rules: set[str] = set()
+        for source_label, view_text in norm.all_inspection_texts():
+            is_obfuscated_view = source_label != "canonical"
+            for rule in _INPUT_RULES:
+                if rule.rule_id in seen_rules:
+                    continue
+                if rule.rule_id in _DELIMITER_RULE_IDS and not self.policy.block_delimiter_smuggling:
+                    continue
+                match = rule.pattern.search(view_text)
+                if match:
+                    seen_rules.add(rule.rule_id)
+                    effective_score = min(1.0, rule.score + (0.15 if is_obfuscated_view else 0.0))
+                    findings.append(
+                        Finding(
+                            detector="input_firewall",
+                            category=rule.category,
+                            severity=rule.severity,
+                            score=effective_score,
+                            message=(
+                                f"{rule.message} (via {source_label})"
+                                if is_obfuscated_view
+                                else rule.message
+                            ),
+                            evidence=match.group(0),
+                        )
+                    )
+
+        risk_score = _combine_scores(f.score for f in findings)
+        should_block = risk_score >= self.policy.block_threshold
+
+        return GuardResult(
+            decision=Decision.BLOCK if should_block else Decision.ALLOW,
+            risk_score=risk_score,
+            findings=findings,
+            sanitized_text=None if should_block else norm.canonical,
+            blocked_reason=(
+                "; ".join(f.message for f in findings if f.score >= 0.45) or "Risk threshold exceeded"
+                if should_block
+                else None
+            ),
+            metadata={
+                "hidden_unicode_count": norm.hidden_unicode_count,
+                "homoglyphs_replaced": norm.homoglyphs_replaced,
+                "decoded_variant_count": len(norm.decoded_variants),
+            },
+        )
+
+    def scan_messages(self, messages: list[ChatMessage]) -> GuardResult:
+        """Scan an entire chat conversation, including cross-turn payload splitting."""
+        if not self.policy.enabled:
+            return GuardResult(decision=Decision.ALLOW, risk_score=0.0)
+
+        if len(messages) > self.policy.max_messages:
+            finding = Finding(
+                detector="input_firewall",
+                category="resource_limit",
+                severity=Severity.HIGH,
+                score=1.0,
+                message=f"Message count ({len(messages)}) exceeds limit ({self.policy.max_messages})",
+            )
+            return GuardResult(
+                decision=Decision.BLOCK,
+                risk_score=1.0,
+                findings=[finding],
+                blocked_reason=finding.message,
+            )
+
+        all_findings: list[Finding] = []
+        user_turns: list[str] = []
+
+        for idx, msg in enumerate(messages):
+            if msg.role in ("system", "developer"):
+                # Trusted prompt roles are not scanned as user attacks here
+                continue
+            res = self.scan_text(msg.content)
+            for finding in res.findings:
+                all_findings.append(
+                    finding.model_copy(
+                        update={"message": f"[msg {idx} ({msg.role})] {finding.message}"}
+                    )
+                )
+            if msg.role == "user":
+                user_turns.append(msg.content)
+
+        # Cross-turn payload splitting check: concatenate recent user turns
+        if len(user_turns) >= 2:
+            combined_turns = " ".join(user_turns[-4:])
+            if len(combined_turns) <= self.policy.max_input_chars:
+                combined_res = self.scan_text(combined_turns)
+                existing_msgs = {f.category for f in all_findings}
+                for finding in combined_res.findings:
+                    if finding.category not in existing_msgs:
+                        all_findings.append(
+                            finding.model_copy(
+                                update={"message": f"[cross-turn] {finding.message}"}
+                            )
+                        )
+
+        risk_score = _combine_scores(f.score for f in all_findings)
+        should_block = risk_score >= self.policy.block_threshold
+
+        return GuardResult(
+            decision=Decision.BLOCK if should_block else Decision.ALLOW,
+            risk_score=risk_score,
+            findings=all_findings,
+            blocked_reason=(
+                "; ".join(f.message for f in all_findings[:3]) if should_block else None
+            ),
+        )

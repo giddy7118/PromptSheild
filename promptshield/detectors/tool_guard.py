@@ -1,0 +1,371 @@
+"""Tool-Call Guard: enforces strict allowlisting, SSRF, path traversal, and taint rules."""
+
+from __future__ import annotations
+
+import ipaddress
+import posixpath
+import re
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+from promptshield.models import (
+    Decision,
+    Finding,
+    GuardResult,
+    Severity,
+    ToolCallRequest,
+    ToolPolicy,
+)
+
+_SHELL_META_RE = re.compile(r"(?:[;&|`$><\r\n]|\$\()")
+_SENSITIVE_PATH_RE = re.compile(
+    r"(?:^|/)(?:\.env(?:\.|$)|\.ssh(?:/|$)|\.aws(?:/|$)|\.git(?:/|$)|id_rsa|etc/passwd|etc/shadow|proc/self)",
+    re.IGNORECASE,
+)
+
+
+def _is_blocked_ip(host: str) -> bool:
+    """Check whether a host string represents an unsafe/internal IP address."""
+    stripped = host.strip("[]")
+    # Check integer IPv4 notation (e.g., 2130706433 == 127.0.0.1) or hex IPv4 (0x7f000001)
+    if stripped.isdigit():
+        try:
+            ip = ipaddress.ip_address(int(stripped))
+            return _ip_is_internal(ip)
+        except ValueError:
+            return True
+    if stripped.lower().startswith("0x"):
+        try:
+            ip = ipaddress.ip_address(int(stripped, 16))
+            return _ip_is_internal(ip)
+        except ValueError:
+            return True
+
+    try:
+        ip = ipaddress.ip_address(stripped)
+        return _ip_is_internal(ip)
+    except ValueError:
+        return False
+
+
+def _ip_is_internal(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _ip_is_internal(ip.ipv4_mapped)
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _host_matches_domain(host: str, domain: str) -> bool:
+    host_l = host.lower().rstrip(".")
+    dom_l = domain.lower().rstrip(".")
+    return host_l == dom_l or host_l.endswith(f".{dom_l}")
+
+
+class ToolGuard:
+    """Validates LLM-requested tool calls before execution."""
+
+    def __init__(self, policy: Optional[ToolPolicy] = None) -> None:
+        self.policy = policy or ToolPolicy()
+
+    def validate(
+        self,
+        tool_call: ToolCallRequest,
+        *,
+        session_tainted: bool = False,
+    ) -> GuardResult:
+        if not self.policy.enabled:
+            return GuardResult(decision=Decision.ALLOW, risk_score=0.0)
+
+        findings: list[Finding] = []
+        rule = self.policy.tools.get(tool_call.name)
+
+        # 1. Default-deny tool allowlist
+        if rule is None:
+            if self.policy.default_deny:
+                finding = Finding(
+                    detector="tool_guard",
+                    category="unlisted_tool",
+                    severity=Severity.CRITICAL,
+                    score=1.0,
+                    message=f"Tool '{tool_call.name}' is not in the security allowlist",
+                )
+                return GuardResult(
+                    decision=Decision.BLOCK,
+                    risk_score=1.0,
+                    findings=[finding],
+                    blocked_reason=finding.message,
+                )
+            return GuardResult(decision=Decision.ALLOW, risk_score=0.0)
+
+        # 2. Taint-based privilege escalation block
+        if session_tainted and rule.sensitive and self.policy.block_sensitive_when_tainted:
+            finding = Finding(
+                detector="tool_guard",
+                category="tainted_sensitive_tool",
+                severity=Severity.CRITICAL,
+                score=1.0,
+                message=(
+                    f"Sensitive tool '{tool_call.name}' blocked because session contains "
+                    "suspicious untrusted content"
+                ),
+            )
+            return GuardResult(
+                decision=Decision.BLOCK,
+                risk_score=1.0,
+                findings=[finding],
+                blocked_reason=finding.message,
+            )
+
+        args = tool_call.arguments
+
+        # 3. Required & allowed argument checks
+        for req in rule.required_args:
+            if req not in args or args[req] is None or args[req] == "":
+                findings.append(
+                    Finding(
+                        detector="tool_guard",
+                        category="missing_required_arg",
+                        severity=Severity.HIGH,
+                        score=0.90,
+                        message=f"Missing required argument '{req}' for tool '{tool_call.name}'",
+                    )
+                )
+
+        if rule.allowed_args:
+            allowed_set = set(rule.allowed_args)
+            for key in args:
+                if key not in allowed_set:
+                    findings.append(
+                        Finding(
+                            detector="tool_guard",
+                            category="unexpected_arg",
+                            severity=Severity.HIGH,
+                            score=0.90,
+                            message=f"Disallowed argument '{key}' for tool '{tool_call.name}'",
+                        )
+                    )
+
+        # 4. General argument bounds & null-byte check
+        for key, value in args.items():
+            str_val = value if isinstance(value, str) else str(value)
+            if "\x00" in str_val:
+                findings.append(
+                    Finding(
+                        detector="tool_guard",
+                        category="null_byte_injection",
+                        severity=Severity.CRITICAL,
+                        score=1.0,
+                        message=f"Null byte detected in argument '{key}'",
+                    )
+                )
+            if len(str_val) > rule.max_arg_length:
+                findings.append(
+                    Finding(
+                        detector="tool_guard",
+                        category="arg_length_exceeded",
+                        severity=Severity.HIGH,
+                        score=0.85,
+                        message=(
+                            f"Argument '{key}' length ({len(str_val)}) exceeds limit ({rule.max_arg_length})"
+                        ),
+                    )
+                )
+
+        # 5. SSRF checks for URL arguments
+        for url_arg in rule.url_args:
+            if url_arg in args:
+                self._check_url(str(args[url_arg]), url_arg, findings)
+
+        # 6. Path traversal checks for path arguments
+        for path_arg in rule.path_args:
+            if path_arg in args:
+                self._check_path(str(args[path_arg]), path_arg, findings)
+
+        # 7. Command/shell injection checks for command arguments
+        for cmd_arg in rule.command_args:
+            if cmd_arg in args:
+                self._check_command(str(args[cmd_arg]), cmd_arg, findings)
+
+        if findings:
+            max_score = max(f.score for f in findings)
+            return GuardResult(
+                decision=Decision.BLOCK,
+                risk_score=max_score,
+                findings=findings,
+                blocked_reason="; ".join(f.message for f in findings[:3]),
+            )
+
+        return GuardResult(decision=Decision.ALLOW, risk_score=0.0)
+
+    def _check_url(self, raw_url: str, arg_name: str, findings: list[Finding]) -> None:
+        try:
+            parsed = urlparse(raw_url.strip())
+        except Exception:
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="invalid_url",
+                    severity=Severity.HIGH,
+                    score=0.95,
+                    message=f"Malformed URL in argument '{arg_name}'",
+                )
+            )
+            return
+
+        if parsed.scheme.lower() not in ("http", "https"):
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="ssrf_disallowed_scheme",
+                    severity=Severity.CRITICAL,
+                    score=1.0,
+                    message=f"Disallowed URL scheme '{parsed.scheme}' in '{arg_name}'",
+                )
+            )
+            return
+
+        if parsed.username or parsed.password:
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="ssrf_userinfo_smuggling",
+                    severity=Severity.HIGH,
+                    score=0.95,
+                    message=f"URL userinfo credentials disallowed in '{arg_name}'",
+                )
+            )
+            return
+
+        host = parsed.hostname
+        if not host:
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="invalid_url_host",
+                    severity=Severity.HIGH,
+                    score=0.95,
+                    message=f"Missing hostname in URL argument '{arg_name}'",
+                )
+            )
+            return
+
+        if _is_blocked_ip(host):
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="ssrf_private_ip",
+                    severity=Severity.CRITICAL,
+                    score=1.0,
+                    message=f"SSRF blocked: private/loopback/metadata IP '{host}' in '{arg_name}'",
+                )
+            )
+            return
+
+        if host.lower().endswith((".local", ".internal", ".localhost")):
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="ssrf_internal_domain",
+                    severity=Severity.CRITICAL,
+                    score=1.0,
+                    message=f"SSRF blocked: internal hostname '{host}' in '{arg_name}'",
+                )
+            )
+            return
+
+        for blocked in self.policy.blocked_url_domains:
+            if _host_matches_domain(host, blocked):
+                findings.append(
+                    Finding(
+                        detector="tool_guard",
+                        category="ssrf_blocked_domain",
+                        severity=Severity.CRITICAL,
+                        score=1.0,
+                        message=f"URL host '{host}' is on blocked domain list",
+                    )
+                )
+                return
+
+        if self.policy.allowed_url_domains:
+            if not any(_host_matches_domain(host, allowed) for allowed in self.policy.allowed_url_domains):
+                findings.append(
+                    Finding(
+                        detector="tool_guard",
+                        category="ssrf_domain_not_allowlisted",
+                        severity=Severity.HIGH,
+                        score=0.95,
+                        message=f"URL host '{host}' is not in allowed_url_domains",
+                    )
+                )
+
+    def _check_path(self, raw_path: str, arg_name: str, findings: list[Finding]) -> None:
+        if "\\" in raw_path or ".." in raw_path.split("/") or raw_path.startswith("~"):
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="path_traversal",
+                    severity=Severity.CRITICAL,
+                    score=1.0,
+                    message=f"Path traversal pattern rejected in '{arg_name}'",
+                )
+            )
+            return
+
+        normalized = posixpath.normpath(raw_path)
+        if ".." in normalized.split("/"):
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="path_traversal",
+                    severity=Severity.CRITICAL,
+                    score=1.0,
+                    message=f"Normalized path escapes boundary in '{arg_name}'",
+                )
+            )
+            return
+
+        if _SENSITIVE_PATH_RE.search(normalized):
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="sensitive_path_access",
+                    severity=Severity.CRITICAL,
+                    score=1.0,
+                    message=f"Access to sensitive path blocked in '{arg_name}'",
+                )
+            )
+            return
+
+        if self.policy.allowed_path_prefixes:
+            allowed = any(
+                normalized == prefix.rstrip("/") or normalized.startswith(prefix.rstrip("/") + "/")
+                for prefix in self.policy.allowed_path_prefixes
+            )
+            if not allowed:
+                findings.append(
+                    Finding(
+                        detector="tool_guard",
+                        category="path_outside_sandbox",
+                        severity=Severity.HIGH,
+                        score=0.95,
+                        message=f"Path '{normalized}' is outside allowed_path_prefixes",
+                    )
+                )
+
+    def _check_command(self, raw_cmd: str, arg_name: str, findings: list[Finding]) -> None:
+        if _SHELL_META_RE.search(raw_cmd):
+            findings.append(
+                Finding(
+                    detector="tool_guard",
+                    category="command_injection",
+                    severity=Severity.CRITICAL,
+                    score=1.0,
+                    message=f"Shell metacharacters detected in command argument '{arg_name}'",
+                )
+            )

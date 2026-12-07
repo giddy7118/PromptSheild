@@ -1,0 +1,99 @@
+"""FastAPI reverse proxy adapter for PromptShield (install with `pip install -e ".[server]"`)."""
+
+from __future__ import annotations
+
+import os
+from typing import Any, Optional
+
+from promptshield.pipeline import SecurityPipeline
+from promptshield.proxy.core import ProxyEngine, UpstreamCaller
+
+
+def create_fastapi_app(
+    policy_path: Optional[str] = None,
+    *,
+    upstream_url: Optional[str] = None,
+    upstream_caller: Optional[UpstreamCaller] = None,
+) -> Any:
+    """Create a FastAPI application exposing PromptShield proxy & sidecar endpoints."""
+    try:
+        from fastapi import FastAPI, Request
+        from fastapi.responses import JSONResponse
+    except ImportError as exc:
+        raise ImportError(
+            "FastAPI dependencies are not installed. Install them with: "
+            "pip install -e '.[server]' (or use promptshield.proxy.aiohttp_app)."
+        ) from exc
+
+    resolved_policy = policy_path or os.environ.get("PROMPTSHIELD_POLICY")
+    pipeline = SecurityPipeline(resolved_policy)
+    engine = ProxyEngine(
+        pipeline,
+        upstream_url=upstream_url,
+        upstream_caller=upstream_caller,
+    )
+
+    app = FastAPI(title="PromptShield LLM Security Gateway", version="0.1.0")
+
+    async def _read_json(request: Request) -> Optional[dict[str, Any]]:
+        try:
+            data = await request.json()
+        except Exception:
+            return None
+        return data if isinstance(data, dict) else None
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok", "service": "promptshield"}
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(request: Request) -> JSONResponse:
+        body = await _read_json(request)
+        if body is None:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+            )
+        status, payload = await engine.handle_chat_completions(body, dict(request.headers))
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.post("/v1/guard/input")
+    async def guard_input(request: Request) -> JSONResponse:
+        body = await _read_json(request)
+        if body is None:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+            )
+        status, payload = await engine.handle_guard_input(body)
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.post("/v1/guard/output")
+    async def guard_output(request: Request) -> JSONResponse:
+        body = await _read_json(request)
+        if body is None:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+            )
+        status, payload = await engine.handle_guard_output(body)
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.post("/v1/guard/tool")
+    async def guard_tool(request: Request) -> JSONResponse:
+        body = await _read_json(request)
+        if body is None:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+                )
+        status, payload = await engine.handle_guard_tool(body)
+        return JSONResponse(status_code=status, content=payload)
+
+    return app
+
+
+try:
+    app = create_fastapi_app()
+except ImportError:
+    app = None
