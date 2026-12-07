@@ -313,11 +313,11 @@ class ProxyEngine:
         raw_system_prompt: Optional[str] = None
         canary_token: Optional[str] = None
 
-        for msg in upstream_messages:
-            if msg["role"] == "system" and raw_system_prompt is None:
-                raw_system_prompt = msg["content"]
+        for parsed_msg, msg_dict in zip(parsed_messages, upstream_messages):
+            if parsed_msg.role == "system" and raw_system_prompt is None:
+                raw_system_prompt = parsed_msg.text_content()
                 protected_sys, canary_token = self.pipeline.prepare_system_prompt(raw_system_prompt)
-                msg["content"] = protected_sys
+                msg_dict["content"] = protected_sys
                 break
 
         if raw_system_prompt is None:

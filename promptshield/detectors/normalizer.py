@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import html
 import re
 import unicodedata
@@ -62,6 +63,8 @@ _LEET_TRANS = str.maketrans({
 _BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
 _HEX_CANDIDATE_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]{16,})\b")
 _SPACED_LETTERS_RE = re.compile(r"(?:\b[A-Za-z] ){3,}[A-Za-z]\b")
+_SYMBOL_SPACED_LETTERS_RE = re.compile(r"(?:\b[A-Za-z][.\-_]){3,}[A-Za-z]\b")
+_CIPHER_HINT_RE = re.compile(r"\b(?:rot[-_\s]?13|caesar|cipher)\b", re.IGNORECASE)
 
 
 def _is_mostly_printable(text: str, threshold: float = 0.85) -> bool:
@@ -150,6 +153,17 @@ class TextNormalizer:
         )
         if spaced_collapsed != canonical:
             result.deobfuscated_views.append(("spaced_letters", spaced_collapsed))
+
+        symbol_collapsed = _SYMBOL_SPACED_LETTERS_RE.sub(
+            lambda m: re.sub(r"[.\-_]", "", m.group(0)), canonical
+        )
+        if symbol_collapsed != canonical:
+            result.deobfuscated_views.append(("symbol_spaced", symbol_collapsed))
+
+        if _CIPHER_HINT_RE.search(canonical):
+            rot13_text = codecs.decode(canonical, "rot_13")
+            if rot13_text != canonical:
+                result.decoded_variants.append(("rot13", rot13_text))
 
         return result
 

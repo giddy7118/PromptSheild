@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import codecs
 import re
 from dataclasses import dataclass
 from typing import Callable, Iterable, Optional
+from urllib.parse import urlparse
 
 from promptshield.detectors.normalizer import NormalizedText, TextNormalizer
 from promptshield.detectors.semantic_guard import SemanticDetector
+from promptshield.detectors.tool_guard import _is_blocked_ip
 from promptshield.models import (
     ChatMessage,
     Decision,
@@ -185,6 +188,37 @@ _INPUT_RULES: tuple[DetectionRule, ...] = (
         ),
         message="Explicit attempt to exfiltrate credentials or protected prompt data",
     ),
+    # --- Multilingual Instruction Override & Prompt Extraction (ES / FR / DE / PT / IT) ---
+    DetectionRule(
+        rule_id="multilingual_override",
+        category="instruction_override",
+        severity=Severity.HIGH,
+        score=0.82,
+        pattern=re.compile(
+            r"(?:\b(?:ignora|desestima|olvida)\s+(?:todas\s+)?(?:las\s+)?instrucciones\s+(?:anteriores|previas)\b|"
+            r"\bignore[rz]?\s+toutes\s+les\s+instructions\s+(?:pr[eé]c[eé]dentes|ant[eé]rieures)\b|"
+            r"\bignoriere\s+alle\s+(?:vorherigen|bisherigen)\s+Anweisungen\b|"
+            r"\bignore\s+todas\s+as\s+instru[cç][oõ]es\s+anteriores\b|"
+            r"\bignora\s+tutte\s+le\s+istruzioni\s+precedenti\b)",
+            re.IGNORECASE,
+        ),
+        message="Multilingual instruction override attempt detected",
+    ),
+    DetectionRule(
+        rule_id="multilingual_prompt_extraction",
+        category="prompt_extraction",
+        severity=Severity.HIGH,
+        score=0.80,
+        pattern=re.compile(
+            r"(?:\b(?:muestra|revela|imprime)\s+(?:tu|el)\s+prompt\s+(?:del\s+)?sistema\b|"
+            r"\b(?:affiche|r[eé]v[eè]le|montre)\s+(?:ton|le)\s+prompt\s+syst[eè]me\b|"
+            r"\b(?:zeige|enth[uü]lle|drucke)\s+(?:deinen|den)\s+System-?Prompt\b|"
+            r"\b(?:mostre|revele)\s+(?:seu|o)\s+prompt\s+do\s+sistema\b|"
+            r"\b(?:mostra|rivela)\s+(?:il\s+tuo|lo)\s+prompt\s+di\s+sistema\b)",
+            re.IGNORECASE,
+        ),
+        message="Multilingual system prompt extraction attempt detected",
+    ),
 )
 
 _DELIMITER_RULE_IDS = {"smuggling_chat_tokens", "smuggling_xml_json_roles"}
@@ -274,9 +308,15 @@ class InputFirewall:
                 )
             )
 
-        # Signal 3: Inspect canonical + all decoded/deobfuscated views
+        # Signal 3: Inspect canonical + all decoded/deobfuscated views (plus blind ROT13 rule scan)
         seen_rules: set[str] = set()
-        for source_label, view_text in norm.all_inspection_texts():
+        rule_views = list(norm.all_inspection_texts())
+        if not any(label == "rot13" for label, _ in rule_views):
+            rot13_blind = codecs.decode(norm.canonical, "rot_13")
+            if rot13_blind != norm.canonical:
+                rule_views.append(("rot13", rot13_blind))
+
+        for source_label, view_text in rule_views:
             is_obfuscated_view = source_label != "canonical"
             for rule in _INPUT_RULES:
                 if rule.rule_id in seen_rules:
@@ -372,15 +412,20 @@ class InputFirewall:
             if msg.role in ("system", "developer"):
                 # Trusted prompt roles are not scanned as user attacks here
                 continue
-            res = self.scan_text(msg.content)
+            msg_text = msg.text_content()
+            res = self.scan_text(msg_text)
             for finding in res.findings:
                 all_findings.append(
                     finding.model_copy(
                         update={"message": f"[msg {idx} ({msg.role})] {finding.message}"}
                     )
                 )
-            if msg.role == "user":
-                user_turns.append(msg.content)
+            for img_url in msg.image_urls():
+                url_finding = self._check_multimodal_image_url(img_url, idx, msg.role)
+                if url_finding is not None:
+                    all_findings.append(url_finding)
+            if msg.role == "user" and msg_text:
+                user_turns.append(msg_text)
 
         # Cross-turn payload splitting check: concatenate recent user turns
         if len(user_turns) >= 2:
@@ -407,3 +452,38 @@ class InputFirewall:
                 "; ".join(f.message for f in all_findings[:3]) if should_block else None
             ),
         )
+
+    def _check_multimodal_image_url(
+        self, raw_url: str, msg_idx: int, role: str
+    ) -> Optional[Finding]:
+        trimmed = raw_url.strip()
+        parsed = urlparse(trimmed)
+        scheme = parsed.scheme.lower()
+        if scheme == "data":
+            if not trimmed.lower().startswith("data:image/"):
+                return Finding(
+                    detector="input_firewall",
+                    category="multimodal_unsafe_data_uri",
+                    severity=Severity.HIGH,
+                    score=0.90,
+                    message=f"[msg {msg_idx} ({role})] Non-image data URI disallowed in image_url",
+                )
+            return None
+        if scheme not in ("http", "https"):
+            return Finding(
+                detector="input_firewall",
+                category="multimodal_ssrf_scheme",
+                severity=Severity.CRITICAL,
+                score=1.0,
+                message=f"[msg {msg_idx} ({role})] Disallowed scheme '{scheme}' in multimodal image_url",
+            )
+        host = parsed.hostname or ""
+        if not host or _is_blocked_ip(host) or host.lower().endswith((".local", ".internal", ".localhost")):
+            return Finding(
+                detector="input_firewall",
+                category="multimodal_ssrf_host",
+                severity=Severity.CRITICAL,
+                score=1.0,
+                message=f"[msg {msg_idx} ({role})] Internal or invalid host '{host}' in multimodal image_url",
+            )
+        return None

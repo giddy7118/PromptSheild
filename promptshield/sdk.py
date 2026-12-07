@@ -106,8 +106,8 @@ class PromptShieldGuard:
 
         for msg in parsed_messages:
             if msg.role == "system" and raw_system_prompt is None:
-                raw_system_prompt = msg.content
-                protected_sys, canary_token = self.pipeline.prepare_system_prompt(msg.content)
+                raw_system_prompt = msg.text_content()
+                protected_sys, canary_token = self.pipeline.prepare_system_prompt(raw_system_prompt)
                 final_messages.append(msg.model_copy(update={"content": protected_sys}))
             else:
                 final_messages.append(msg)

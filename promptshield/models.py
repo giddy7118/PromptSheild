@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field
+from typing import Any, Literal, Optional, Union
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Decision(str, Enum):
@@ -52,12 +52,46 @@ class GuardResult(BaseModel):
 
 
 class ChatMessage(BaseModel):
-    """OpenAI-compatible chat message representation."""
+    """OpenAI-compatible chat message representation (supports text, multimodal parts, and None)."""
+
+    model_config = ConfigDict(extra="allow")
 
     role: Literal["system", "developer", "user", "assistant", "tool"]
-    content: str = ""
+    content: Optional[Union[str, list[dict[str, Any]]]] = ""
     name: Optional[str] = None
     tool_call_id: Optional[str] = None
+
+    def text_content(self) -> str:
+        """Extract concatenated text from string or multimodal content parts."""
+        if self.content is None:
+            return ""
+        if isinstance(self.content, str):
+            return self.content
+        parts: list[str] = []
+        for item in self.content:
+            if not isinstance(item, dict):
+                continue
+            item_type = str(item.get("type", "")).lower()
+            if item_type in ("text", "input_text", "") and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            elif isinstance(item.get("input_text"), str):
+                parts.append(item["input_text"])
+        return "\n".join(parts)
+
+    def image_urls(self) -> list[str]:
+        """Extract image_url targets from multimodal content parts."""
+        if not isinstance(self.content, list):
+            return []
+        urls: list[str] = []
+        for item in self.content:
+            if not isinstance(item, dict):
+                continue
+            img = item.get("image_url")
+            if isinstance(img, dict) and isinstance(img.get("url"), str):
+                urls.append(img["url"])
+            elif isinstance(img, str):
+                urls.append(img)
+        return urls
 
 
 class ToolCallRequest(BaseModel):

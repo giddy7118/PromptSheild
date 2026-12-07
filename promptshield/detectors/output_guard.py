@@ -9,6 +9,7 @@ import secrets
 from typing import Optional
 from urllib.parse import urlparse
 
+from promptshield.detectors.normalizer import TextNormalizer
 from promptshield.models import (
     Decision,
     Finding,
@@ -71,8 +72,10 @@ _SSN_RE = re.compile(r"\b(?!000|666|9\d{2})\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b")
 _CC_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 _PHONE_RE = re.compile(r"(?<!\w)(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b")
 
-# --- Markdown Exfiltration Pattern ---
+# --- Markdown & HTML Exfiltration Patterns ---
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", re.IGNORECASE)
+_MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\((https?://[^)\s]+)\)", re.IGNORECASE)
+_HTML_IMG_RE = re.compile(r"<img\b[^>]*\bsrc\s*=\s*[\"']?(https?://[^\"'\s>]+)", re.IGNORECASE)
 _SUSPICIOUS_EXFIL_QUERY_RE = re.compile(
     r"(?:data|secret|token|prompt|leak|exfil|key|password|session|context)=",
     re.IGNORECASE,
@@ -109,8 +112,11 @@ def _luhn_valid(digits: str) -> bool:
     return total % 10 == 0
 
 
-def _word_ngrams(text: str, n: int = 5) -> set[tuple[str, ...]]:
-    words = re.findall(r"[a-z0-9]+", text.lower())
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _word_ngrams(words: list[str], n: int = 5) -> set[tuple[str, ...]]:
     if len(words) < n:
         return set()
     return {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
@@ -136,6 +142,13 @@ class OutputGuard:
 
     def __init__(self, policy: Optional[OutputPolicy] = None) -> None:
         self.policy = policy or OutputPolicy()
+        self._normalizer = TextNormalizer(max_decode_depth=2)
+
+    def _is_allowed_host(self, host: str) -> bool:
+        return any(
+            host == dom.lower() or host.endswith(f".{dom.lower()}")
+            for dom in self.policy.allowed_image_domains
+        )
 
     def scan(
         self,
@@ -151,15 +164,26 @@ class OutputGuard:
         sanitized = output_text
         force_block = False
 
-        # 1. Canary Token Leak Check (raw, lowercase, reversed, base64)
+        norm = self._normalizer.normalize(output_text)
+        inspection_views = [output_text] + [v for _, v in norm.all_inspection_texts()]
+
+        # 1. Canary Token Leak Check (raw, lowercase, reversed, base64, hex, spaced/zero-width)
         if self.policy.enable_canary_tokens and canary_token:
-            canary_variants = {
-                canary_token,
-                canary_token.lower(),
-                canary_token[::-1],
-                base64.b64encode(canary_token.encode("utf-8")).decode("ascii"),
-            }
-            if any(variant in output_text for variant in canary_variants):
+            canary_lower = canary_token.lower()
+            canary_rev_lower = canary_lower[::-1]
+            canary_b64 = base64.b64encode(canary_token.encode("utf-8")).decode("ascii").lower()
+            canary_hex = canary_token.encode("utf-8").hex().lower()
+            canary_variants = (canary_lower, canary_rev_lower, canary_b64, canary_hex)
+
+            leaked_canary = False
+            for view in inspection_views:
+                view_lower = view.lower()
+                compact_alnum = re.sub(r"[^a-z0-9]", "", view_lower)
+                if any(v in view_lower or v in compact_alnum for v in canary_variants):
+                    leaked_canary = True
+                    break
+
+            if leaked_canary:
                 force_block = True
                 findings.append(
                     Finding(
@@ -171,12 +195,14 @@ class OutputGuard:
                     )
                 )
 
-        # 2. System Prompt Overlap / Extraction Leak Check
+        # 2. System Prompt Overlap / Extraction Leak Check (including <5-word prompts)
         if self.policy.block_system_prompt_leak and system_prompt:
             base_prompt = _CANARY_MARKER_RE.sub("", system_prompt).strip()
-            sys_ngrams = _word_ngrams(base_prompt, n=5)
-            if sys_ngrams:
-                out_ngrams = _word_ngrams(output_text, n=5)
+            sys_words = _words(base_prompt)
+            out_words = _words(norm.canonical)
+            if len(sys_words) >= 5:
+                sys_ngrams = _word_ngrams(sys_words, n=5)
+                out_ngrams = _word_ngrams(out_words, n=5)
                 overlap = len(sys_ngrams & out_ngrams) / len(sys_ngrams)
                 if overlap >= self.policy.system_prompt_overlap_threshold:
                     force_block = True
@@ -191,27 +217,56 @@ class OutputGuard:
                             ),
                         )
                     )
-
-        # 3. Markdown Image / Zero-Click Exfiltration Guard
-        if self.policy.block_markdown_exfiltration:
-            for match in _MD_IMAGE_RE.finditer(output_text):
-                url = match.group(1)
-                parsed = urlparse(url)
-                host = (parsed.hostname or "").lower()
-                is_allowed_host = any(
-                    host == dom.lower() or host.endswith(f".{dom.lower()}")
-                    for dom in self.policy.allowed_image_domains
-                )
-                has_suspicious_query = bool(_SUSPICIOUS_EXFIL_QUERY_RE.search(parsed.query))
-                if has_suspicious_query or (not self.policy.allowed_image_domains) or (not is_allowed_host):
+            elif len(sys_words) >= 3:
+                sys_phrase = " ".join(sys_words)
+                out_phrase = " ".join(out_words)
+                if sys_phrase in out_phrase:
                     force_block = True
                     findings.append(
                         Finding(
                             detector="output_guard",
-                            category="markdown_exfiltration",
+                            category="system_prompt_leak",
+                            severity=Severity.CRITICAL,
+                            score=1.0,
+                            message="Verbatim short system prompt leaked in output",
+                        )
+                    )
+
+        # 3. Markdown Image, HTML <img>, and Suspicious Exfiltration Link Guard
+        if self.policy.block_markdown_exfiltration:
+            for image_pattern in (_MD_IMAGE_RE, _HTML_IMG_RE):
+                for match in image_pattern.finditer(output_text):
+                    url = match.group(1)
+                    parsed = urlparse(url)
+                    host = (parsed.hostname or "").lower()
+                    is_allowed_host = self._is_allowed_host(host)
+                    has_suspicious_query = bool(_SUSPICIOUS_EXFIL_QUERY_RE.search(parsed.query))
+                    if has_suspicious_query or (not self.policy.allowed_image_domains) or (not is_allowed_host):
+                        force_block = True
+                        findings.append(
+                            Finding(
+                                detector="output_guard",
+                                category="markdown_exfiltration",
+                                severity=Severity.HIGH,
+                                score=0.95,
+                                message=f"Potential image data exfiltration blocked ({host})",
+                                evidence=url,
+                            )
+                        )
+
+            for match in _MD_LINK_RE.finditer(output_text):
+                url = match.group(1)
+                parsed = urlparse(url)
+                host = (parsed.hostname or "").lower()
+                if _SUSPICIOUS_EXFIL_QUERY_RE.search(parsed.query) and not self._is_allowed_host(host):
+                    force_block = True
+                    findings.append(
+                        Finding(
+                            detector="output_guard",
+                            category="link_exfiltration",
                             severity=Severity.HIGH,
                             score=0.95,
-                            message=f"Potential markdown image data exfiltration blocked ({host})",
+                            message=f"Potential link query data exfiltration blocked ({host})",
                             evidence=url,
                         )
                     )
