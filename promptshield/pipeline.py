@@ -49,7 +49,10 @@ class SecurityPipeline:
 
     def _apply_policy(self, loaded: SecurityPolicy) -> None:
         self.policy = loaded
-        self.input_firewall = InputFirewall(self.policy.input_firewall)
+        self.input_firewall = InputFirewall(
+            self.policy.input_firewall,
+            tool_policy=self.policy.tool_guard,
+        )
         self.indirect_guard = IndirectInjectionGuard(self.policy.indirect_guard)
         self.tool_guard = ToolGuard(self.policy.tool_guard)
         self.output_guard = OutputGuard(self.policy.output_guard)
@@ -252,6 +255,93 @@ class SecurityPipeline:
                 canary_token=canary_token,
             ),
         )
+
+    def check_tool_call_leaks(
+        self,
+        arguments: dict[str, Any],
+        *,
+        system_prompt: Optional[str] = None,
+        canary_token: Optional[str] = None,
+        request_id: Optional[str] = None,
+        actor_id: Optional[str] = None,
+    ) -> tuple[GuardResult, dict[str, Any]]:
+        """Scan string values inside tool-call arguments for secrets, PII, canary, or prompt leaks."""
+        rid = request_id or self.new_request_id()
+        sanitized_holder: dict[str, Any] = {"args": arguments}
+
+        def _scan_args(og: OutputGuard) -> GuardResult:
+            if not og.policy.enabled:
+                return GuardResult(decision=Decision.ALLOW, risk_score=0.0)
+
+            all_findings: list[Finding] = []
+            leaves: list[str] = []
+            redacted_any = False
+
+            def _walk(node: Any) -> tuple[Any, Optional[GuardResult]]:
+                nonlocal redacted_any
+                if isinstance(node, str):
+                    leaves.append(node)
+                    res = og.scan(
+                        node,
+                        system_prompt=system_prompt,
+                        canary_token=canary_token,
+                    )
+                    if res.is_blocked:
+                        return node, res
+                    if res.decision == Decision.REDACT and res.sanitized_text is not None:
+                        redacted_any = True
+                        all_findings.extend(res.findings)
+                        return res.sanitized_text, None
+                    return node, None
+                if isinstance(node, list):
+                    out_list = []
+                    for item in node:
+                        sanitized_item, blocked_res = _walk(item)
+                        if blocked_res is not None:
+                            return node, blocked_res
+                        out_list.append(sanitized_item)
+                    return out_list, None
+                if isinstance(node, dict):
+                    out_dict: dict[str, Any] = {}
+                    for k, v in node.items():
+                        sanitized_val, blocked_res = _walk(v)
+                        if blocked_res is not None:
+                            return node, blocked_res
+                        out_dict[k] = sanitized_val
+                    return out_dict, None
+                return node, None
+
+            sanitized_tree, blocked = _walk(arguments)
+            if blocked is not None:
+                return blocked
+
+            # Catch leaks split across multiple tool arguments
+            if len(leaves) > 1:
+                combined_res = og.scan(
+                    "\n".join(leaves),
+                    system_prompt=system_prompt,
+                    canary_token=canary_token,
+                )
+                if combined_res.is_blocked:
+                    return combined_res
+
+            sanitized_holder["args"] = sanitized_tree
+            if redacted_any and all_findings:
+                return GuardResult(
+                    decision=Decision.REDACT,
+                    risk_score=max(f.score for f in all_findings),
+                    findings=all_findings,
+                )
+            return GuardResult(decision=Decision.ALLOW, risk_score=0.0)
+
+        res = self._run_fail_closed(
+            stage="output_guard",
+            request_id=rid,
+            actor_id=actor_id,
+            detector_attr="output_guard",
+            fn=_scan_args,
+        )
+        return res, sanitized_holder["args"]
 
     def get_metrics(self) -> dict[str, Any]:
         with self._policy_lock:

@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from promptshield.detectors.normalizer import NormalizedText, TextNormalizer
 from promptshield.detectors.semantic_guard import SemanticDetector
-from promptshield.detectors.tool_guard import _is_blocked_ip
+from promptshield.detectors.tool_guard import ToolGuard
 from promptshield.models import (
     ChatMessage,
     Decision,
@@ -18,6 +18,7 @@ from promptshield.models import (
     GuardResult,
     InputPolicy,
     Severity,
+    ToolPolicy,
 )
 
 
@@ -242,12 +243,14 @@ class InputFirewall:
         *,
         semantic_detector: Optional[SemanticDetector] = None,
         custom_semantic_scorer: Optional[Callable[[str], float]] = None,
+        tool_policy: Optional[ToolPolicy] = None,
     ) -> None:
         self.policy = policy or InputPolicy()
         self.normalizer = TextNormalizer(max_decode_depth=self.policy.max_decode_depth)
         self.semantic_detector = semantic_detector or SemanticDetector(
             custom_scorer=custom_semantic_scorer
         )
+        self._url_guard = ToolGuard(tool_policy or ToolPolicy())
 
     def scan_text(self, text: str) -> GuardResult:
         """Scan a single untrusted text input."""
@@ -421,9 +424,9 @@ class InputFirewall:
                     )
                 )
             for img_url in msg.image_urls():
-                url_finding = self._check_multimodal_image_url(img_url, idx, msg.role)
-                if url_finding is not None:
-                    all_findings.append(url_finding)
+                all_findings.extend(
+                    self._check_multimodal_image_url(img_url, idx, msg.role)
+                )
             if msg.role == "user" and msg_text:
                 user_turns.append(msg_text)
 
@@ -455,35 +458,29 @@ class InputFirewall:
 
     def _check_multimodal_image_url(
         self, raw_url: str, msg_idx: int, role: str
-    ) -> Optional[Finding]:
+    ) -> list[Finding]:
         trimmed = raw_url.strip()
-        parsed = urlparse(trimmed)
-        scheme = parsed.scheme.lower()
-        if scheme == "data":
+        if urlparse(trimmed).scheme.lower() == "data":
             if not trimmed.lower().startswith("data:image/"):
-                return Finding(
-                    detector="input_firewall",
-                    category="multimodal_unsafe_data_uri",
-                    severity=Severity.HIGH,
-                    score=0.90,
-                    message=f"[msg {msg_idx} ({role})] Non-image data URI disallowed in image_url",
-                )
-            return None
-        if scheme not in ("http", "https"):
-            return Finding(
-                detector="input_firewall",
-                category="multimodal_ssrf_scheme",
-                severity=Severity.CRITICAL,
-                score=1.0,
-                message=f"[msg {msg_idx} ({role})] Disallowed scheme '{scheme}' in multimodal image_url",
+                return [
+                    Finding(
+                        detector="input_firewall",
+                        category="multimodal_unsafe_data_uri",
+                        severity=Severity.HIGH,
+                        score=0.90,
+                        message=f"[msg {msg_idx} ({role})] Non-image data URI disallowed in image_url",
+                    )
+                ]
+            return []
+
+        url_findings: list[Finding] = []
+        self._url_guard._check_url(raw_url, "image_url", url_findings)
+        return [
+            f.model_copy(
+                update={
+                    "detector": "input_firewall",
+                    "message": f"[msg {msg_idx} ({role})] {f.message}",
+                }
             )
-        host = parsed.hostname or ""
-        if not host or _is_blocked_ip(host) or host.lower().endswith((".local", ".internal", ".localhost")):
-            return Finding(
-                detector="input_firewall",
-                category="multimodal_ssrf_host",
-                severity=Severity.CRITICAL,
-                score=1.0,
-                message=f"[msg {msg_idx} ({role})] Internal or invalid host '{host}' in multimodal image_url",
-            )
-        return None
+            for f in url_findings
+        ]

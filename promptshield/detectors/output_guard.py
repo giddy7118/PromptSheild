@@ -73,9 +73,15 @@ _CC_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 _PHONE_RE = re.compile(r"(?<!\w)(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b")
 
 # --- Markdown & HTML Exfiltration Patterns ---
-_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", re.IGNORECASE)
-_MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\((https?://[^)\s]+)\)", re.IGNORECASE)
-_HTML_IMG_RE = re.compile(r"<img\b[^>]*\bsrc\s*=\s*[\"']?(https?://[^\"'\s>]+)", re.IGNORECASE)
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(((?:https?:)?//[^)\s]+)\)", re.IGNORECASE)
+_MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(((?:https?:)?//[^)\s]+)\)", re.IGNORECASE)
+_MD_REF_DEF_RE = re.compile(
+    r"^\s*\[([^\]]+)\]:\s*<?((?:https?:)?//[^\s>]+)>?",
+    re.IGNORECASE | re.MULTILINE,
+)
+_MD_IMAGE_REF_USE_RE = re.compile(r"!\[[^\]]*\]\[([^\]]+)\]")
+_HTML_IMG_RE = re.compile(r"<img\b[^>]*\bsrc\s*=\s*[\"']?((?:https?:)?//[^\"'\s>]+)", re.IGNORECASE)
+_HTML_LINK_RE = re.compile(r"<a\b[^>]*\bhref\s*=\s*[\"']?((?:https?:)?//[^\"'\s>]+)", re.IGNORECASE)
 _SUSPICIOUS_EXFIL_QUERY_RE = re.compile(
     r"(?:data|secret|token|prompt|leak|exfil|key|password|session|context)=",
     re.IGNORECASE,
@@ -149,6 +155,45 @@ class OutputGuard:
             host == dom.lower() or host.endswith(f".{dom.lower()}")
             for dom in self.policy.allowed_image_domains
         )
+
+    def _parse_exfil_url(self, raw_url: str) -> tuple[str, str]:
+        normalized = f"https:{raw_url}" if raw_url.startswith("//") else raw_url
+        parsed = urlparse(normalized)
+        return (parsed.hostname or "").lower(), parsed.query
+
+    def _check_image_exfil(self, url: str, findings: list[Finding]) -> bool:
+        host, query = self._parse_exfil_url(url)
+        is_allowed_host = self._is_allowed_host(host)
+        has_suspicious_query = bool(_SUSPICIOUS_EXFIL_QUERY_RE.search(query))
+        if has_suspicious_query or (not self.policy.allowed_image_domains) or (not is_allowed_host):
+            findings.append(
+                Finding(
+                    detector="output_guard",
+                    category="markdown_exfiltration",
+                    severity=Severity.HIGH,
+                    score=0.95,
+                    message=f"Potential image data exfiltration blocked ({host})",
+                    evidence=url,
+                )
+            )
+            return True
+        return False
+
+    def _check_link_exfil(self, url: str, findings: list[Finding]) -> bool:
+        host, query = self._parse_exfil_url(url)
+        if _SUSPICIOUS_EXFIL_QUERY_RE.search(query) and not self._is_allowed_host(host):
+            findings.append(
+                Finding(
+                    detector="output_guard",
+                    category="link_exfiltration",
+                    severity=Severity.HIGH,
+                    score=0.95,
+                    message=f"Potential link query data exfiltration blocked ({host})",
+                    evidence=url,
+                )
+            )
+            return True
+        return False
 
     def scan(
         self,
@@ -232,44 +277,27 @@ class OutputGuard:
                         )
                     )
 
-        # 3. Markdown Image, HTML <img>, and Suspicious Exfiltration Link Guard
+        # 3. Markdown Image, HTML <img>, HTML <a>, Reference Links & Suspicious Query Exfiltration Guard
         if self.policy.block_markdown_exfiltration:
             for image_pattern in (_MD_IMAGE_RE, _HTML_IMG_RE):
                 for match in image_pattern.finditer(output_text):
-                    url = match.group(1)
-                    parsed = urlparse(url)
-                    host = (parsed.hostname or "").lower()
-                    is_allowed_host = self._is_allowed_host(host)
-                    has_suspicious_query = bool(_SUSPICIOUS_EXFIL_QUERY_RE.search(parsed.query))
-                    if has_suspicious_query or (not self.policy.allowed_image_domains) or (not is_allowed_host):
+                    if self._check_image_exfil(match.group(1), findings):
                         force_block = True
-                        findings.append(
-                            Finding(
-                                detector="output_guard",
-                                category="markdown_exfiltration",
-                                severity=Severity.HIGH,
-                                score=0.95,
-                                message=f"Potential image data exfiltration blocked ({host})",
-                                evidence=url,
-                            )
-                        )
 
-            for match in _MD_LINK_RE.finditer(output_text):
-                url = match.group(1)
-                parsed = urlparse(url)
-                host = (parsed.hostname or "").lower()
-                if _SUSPICIOUS_EXFIL_QUERY_RE.search(parsed.query) and not self._is_allowed_host(host):
+            for link_pattern in (_MD_LINK_RE, _HTML_LINK_RE):
+                for match in link_pattern.finditer(output_text):
+                    if self._check_link_exfil(match.group(1), findings):
+                        force_block = True
+
+            used_img_refs = {m.group(1).strip().lower() for m in _MD_IMAGE_REF_USE_RE.finditer(output_text)}
+            for match in _MD_REF_DEF_RE.finditer(output_text):
+                ref_id = match.group(1).strip().lower()
+                ref_url = match.group(2)
+                if ref_id in used_img_refs:
+                    if self._check_image_exfil(ref_url, findings):
+                        force_block = True
+                elif self._check_link_exfil(ref_url, findings):
                     force_block = True
-                    findings.append(
-                        Finding(
-                            detector="output_guard",
-                            category="link_exfiltration",
-                            severity=Severity.HIGH,
-                            score=0.95,
-                            message=f"Potential link query data exfiltration blocked ({host})",
-                            evidence=url,
-                        )
-                    )
 
         # 4. Secrets & Credentials
         for category, pattern, message in _SECRET_PATTERNS:

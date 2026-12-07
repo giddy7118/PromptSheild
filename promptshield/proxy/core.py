@@ -361,7 +361,8 @@ class ProxyEngine:
         tool_calls: list[dict[str, Any]],
         *,
         prepared: _PreparedProxyRequest,
-    ) -> Optional[tuple[int, dict[str, Any]]]:
+    ) -> tuple[Optional[tuple[int, dict[str, Any]]], bool]:
+        redacted_any = False
         for tc_raw in tool_calls:
             func = tc_raw.get("function") or {}
             tool_name = str(func.get("name") or tc_raw.get("name") or "")
@@ -373,20 +374,26 @@ class ProxyEngine:
                     try:
                         decoded = json.loads(raw_args)
                     except json.JSONDecodeError:
-                        return self._block_response(
-                            request_id=prepared.request_id,
-                            stage="tool_guard",
-                            reason=f"Malformed JSON arguments for tool '{tool_name}'",
-                            risk_score=1.0,
-                            categories=["malformed_tool_args"],
+                        return (
+                            self._block_response(
+                                request_id=prepared.request_id,
+                                stage="tool_guard",
+                                reason=f"Malformed JSON arguments for tool '{tool_name}'",
+                                risk_score=1.0,
+                                categories=["malformed_tool_args"],
+                            ),
+                            False,
                         )
                     if not isinstance(decoded, dict):
-                        return self._block_response(
-                            request_id=prepared.request_id,
-                            stage="tool_guard",
-                            reason=f"Tool arguments for '{tool_name}' must be a JSON object",
-                            risk_score=1.0,
-                            categories=["malformed_tool_args"],
+                        return (
+                            self._block_response(
+                                request_id=prepared.request_id,
+                                stage="tool_guard",
+                                reason=f"Tool arguments for '{tool_name}' must be a JSON object",
+                                risk_score=1.0,
+                                categories=["malformed_tool_args"],
+                            ),
+                            False,
                         )
                     parsed_args = decoded
             elif isinstance(raw_args, dict):
@@ -394,12 +401,15 @@ class ProxyEngine:
             elif raw_args is None:
                 parsed_args = {}
             else:
-                return self._block_response(
-                    request_id=prepared.request_id,
-                    stage="tool_guard",
-                    reason=f"Tool arguments for '{tool_name}' must be a JSON object",
-                    risk_score=1.0,
-                    categories=["malformed_tool_args"],
+                return (
+                    self._block_response(
+                        request_id=prepared.request_id,
+                        stage="tool_guard",
+                        reason=f"Tool arguments for '{tool_name}' must be a JSON object",
+                        risk_score=1.0,
+                        categories=["malformed_tool_args"],
+                    ),
+                    False,
                 )
 
             tc_res = await asyncio.to_thread(
@@ -414,14 +424,51 @@ class ProxyEngine:
                 actor_id=prepared.actor_id,
             )
             if tc_res.is_blocked:
-                return self._block_response(
-                    request_id=prepared.request_id,
-                    stage="tool_guard",
-                    reason=tc_res.blocked_reason or f"Tool call '{tool_name}' blocked",
-                    risk_score=tc_res.risk_score,
-                    categories=[f.category for f in tc_res.findings],
+                return (
+                    self._block_response(
+                        request_id=prepared.request_id,
+                        stage="tool_guard",
+                        reason=tc_res.blocked_reason or f"Tool call '{tool_name}' blocked",
+                        risk_score=tc_res.risk_score,
+                        categories=[f.category for f in tc_res.findings],
+                    ),
+                    False,
                 )
-        return None
+
+            leak_res, sanitized_args = self.pipeline.check_tool_call_leaks(
+                parsed_args,
+                system_prompt=prepared.raw_system_prompt,
+                canary_token=prepared.canary_token,
+                request_id=prepared.request_id,
+                actor_id=prepared.actor_id,
+            )
+            if leak_res.is_blocked:
+                return (
+                    self._block_response(
+                        request_id=prepared.request_id,
+                        stage="output_guard",
+                        reason=leak_res.blocked_reason
+                        or f"Tool call '{tool_name}' blocked due to data leak policy",
+                        risk_score=leak_res.risk_score,
+                        categories=[f.category for f in leak_res.findings],
+                    ),
+                    False,
+                )
+            if leak_res.decision == Decision.REDACT:
+                redacted_any = True
+                if isinstance(tc_raw.get("function"), dict) and "arguments" in tc_raw["function"]:
+                    tc_raw["function"]["arguments"] = (
+                        json.dumps(sanitized_args)
+                        if isinstance(raw_args, str)
+                        else sanitized_args
+                    )
+                else:
+                    tc_raw["arguments"] = (
+                        json.dumps(sanitized_args)
+                        if isinstance(raw_args, str)
+                        else sanitized_args
+                    )
+        return None, redacted_any
 
     async def handle_chat_completions(
         self,
@@ -456,11 +503,13 @@ class ProxyEngine:
         overall_decision = Decision.ALLOW.value
         for choice in choices:
             message = choice.get("message") or {}
-            tool_err = await self._validate_tool_calls(
+            tool_err, tool_redacted = await self._validate_tool_calls(
                 message.get("tool_calls") or [], prepared=prepared
             )
             if tool_err is not None:
                 return tool_err
+            if tool_redacted:
+                overall_decision = Decision.REDACT.value
 
             content = message.get("content")
             if isinstance(content, str) and content:
@@ -685,7 +734,7 @@ class ProxyEngine:
                 {**tool_calls_acc[c_idx][k], "index": k}
                 for k in sorted(tool_calls_acc.get(c_idx, {}))
             ]
-            tool_err = await self._validate_tool_calls(tcs, prepared=prepared)
+            tool_err, _tool_redacted = await self._validate_tool_calls(tcs, prepared=prepared)
             if tool_err is not None:
                 return tool_err[0], None, tool_err[1]
 

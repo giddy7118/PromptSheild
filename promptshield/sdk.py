@@ -169,6 +169,34 @@ class PromptShieldGuard:
                         context_results=context_results,
                         tool_results=tool_results,
                     )
+
+                leak_res, sanitized_args = self.pipeline.check_tool_call_leaks(
+                    tc.arguments,
+                    system_prompt=raw_system_prompt,
+                    canary_token=canary_token,
+                    request_id=request_id,
+                )
+                tool_results.append(leak_res)
+                if leak_res.is_blocked:
+                    if raise_on_block:
+                        raise SecurityBlockError(
+                            leak_res.blocked_reason
+                            or f"Tool call '{tc.name}' blocked by Output Guard",
+                            stage="output_guard",
+                            risk_score=leak_res.risk_score,
+                            categories=[f.category for f in leak_res.findings],
+                            request_id=request_id,
+                        )
+                    return ProtectedChatOutcome(
+                        request_id=request_id,
+                        response_text="[Tool execution blocked by PromptShield Output Guard]",
+                        session_tainted=session_tainted,
+                        input_result=in_res,
+                        context_results=context_results,
+                        tool_results=tool_results,
+                    )
+                if leak_res.decision.value == "redact" and isinstance(tc_raw, dict):
+                    tc_raw["arguments"] = sanitized_args
         else:
             response_text = str(raw_llm_output)
 
