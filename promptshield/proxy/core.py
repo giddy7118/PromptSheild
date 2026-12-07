@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
+from urllib.parse import urlparse
 
 from promptshield.models import ChatMessage, Decision, ToolCallRequest
 from promptshield.pipeline import SecurityPipeline
@@ -19,12 +21,28 @@ UpstreamStreamCaller = Callable[
 _MAX_STREAM_BYTES = 2_000_000
 
 
-def _build_forward_headers(headers: dict[str, str]) -> dict[str, str]:
+def _build_forward_headers(upstream_url: str, headers: dict[str, str]) -> dict[str, str]:
+    """Build safe outbound headers, honoring Connection nominations and HTTPS for auth."""
     forward_headers = {"Content-Type": "application/json"}
-    if "authorization" in headers:
-        forward_headers["Authorization"] = headers["authorization"]
-    elif "Authorization" in headers:
-        forward_headers["Authorization"] = headers["Authorization"]
+
+    # RFC 9110: Any header nominated in `Connection` is hop-by-hop and must not be forwarded.
+    hop_by_hop: set[str] = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"}
+    auth_value: Optional[str] = None
+
+    for key, val in headers.items():
+        key_l = key.lower()
+        if key_l == "connection":
+            for token in val.split(","):
+                name = token.strip().lower()
+                if name:
+                    hop_by_hop.add(name)
+        elif key_l == "authorization" and auth_value is None:
+            auth_value = val
+
+    is_https = urlparse(upstream_url).scheme.lower() == "https"
+    if is_https and auth_value is not None and "authorization" not in hop_by_hop:
+        forward_headers["Authorization"] = auth_value
+
     return forward_headers
 
 
@@ -35,32 +53,7 @@ async def _default_upstream_caller(
     timeout_seconds: float = 60.0,
 ) -> tuple[int, dict[str, Any]]:
     """Forward sanitized payload to an upstream OpenAI-compatible HTTP endpoint."""
-    forward_headers = _build_forward_headers(headers)
-
-    try:
-        import httpx
-
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            resp = await client.post(upstream_url, json=payload, headers=forward_headers)
-            return resp.status_code, resp.json()
-    except ImportError:
-        import aiohttp
-
-        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(upstream_url, json=payload, headers=forward_headers) as resp:
-                data = await resp.json()
-                return resp.status, data
-
-
-async def _default_upstream_stream_caller(
-    upstream_url: str,
-    payload: dict[str, Any],
-    headers: dict[str, str],
-    timeout_seconds: float = 60.0,
-) -> tuple[int, AsyncIterator[bytes]]:
-    """Open an upstream SSE stream and yield raw chunks safely."""
-    forward_headers = _build_forward_headers(headers)
+    forward_headers = _build_forward_headers(upstream_url, headers)
 
     try:
         import httpx
@@ -68,48 +61,60 @@ async def _default_upstream_stream_caller(
         httpx = None
 
     if httpx is not None:
-        client = httpx.AsyncClient(timeout=timeout_seconds)
-        try:
-            req = client.build_request("POST", upstream_url, json=payload, headers=forward_headers)
-            resp = await client.send(req, stream=True)
-        except BaseException:
-            try:
-                await client.aclose()
-            except BaseException:
-                pass
-            raise
+        async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
+            resp = await client.post(upstream_url, json=payload, headers=forward_headers)
+            return resp.status_code, resp.json()
 
-        async def _iter_httpx() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in resp.aiter_bytes():
-                    yield chunk
-            finally:
-                await resp.aclose()
-                await client.aclose()
-
-        return resp.status_code, _iter_httpx()
     import aiohttp
 
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-    session = aiohttp.ClientSession(timeout=timeout)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(
+            upstream_url,
+            json=payload,
+            headers=forward_headers,
+            allow_redirects=False,
+        ) as resp:
+            data = await resp.json()
+            return resp.status, data
+
+
+@contextlib.asynccontextmanager
+async def _open_default_upstream_stream(
+    upstream_url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout_seconds: float = 60.0,
+) -> AsyncIterator[tuple[int, AsyncIterator[bytes]]]:
+    """Single cleanup scope for opening and consuming an upstream SSE stream."""
+    forward_headers = _build_forward_headers(upstream_url, headers)
+
     try:
-        resp = await session.post(upstream_url, json=payload, headers=forward_headers)
-    except BaseException:
-        try:
-            await session.close()
-        except BaseException:
-            pass
-        raise
+        import httpx
+    except ImportError:
+        httpx = None
 
-        async def _iter_aiohttp() -> AsyncIterator[bytes]:
+    if httpx is not None:
+        async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
+            req = client.build_request("POST", upstream_url, json=payload, headers=forward_headers)
+            resp = await client.send(req, stream=True)
             try:
-                async for chunk in resp.content.iter_any():
-                    yield chunk
+                yield resp.status_code, resp.aiter_bytes()
             finally:
-                resp.release()
-                await session.close()
+                await resp.aclose()
+        return
 
-        return resp.status, _iter_aiohttp()
+    import aiohttp
+
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(
+            upstream_url,
+            json=payload,
+            headers=forward_headers,
+            allow_redirects=False,
+        ) as resp:
+            yield resp.status, resp.content.iter_any()
 
 
 @dataclass
@@ -122,15 +127,25 @@ class _PreparedProxyRequest:
     session_tainted: bool
 
 
-def _extract_actor_id(body: dict[str, Any], headers: dict[str, str]) -> Optional[str]:
-    lower_headers = {k.lower(): v for k, v in headers.items()}
-    for h in ("x-user-id", "x-forwarded-for", "x-real-ip"):
-        val = lower_headers.get(h)
-        if val:
-            return val.split(",")[0].strip()[:128]
-    user_val = body.get("user")
-    if isinstance(user_val, str) and user_val.strip():
-        return user_val.strip()[:128]
+def _extract_actor_id(
+    body: dict[str, Any],
+    headers: dict[str, str],
+    *,
+    peer_ip: Optional[str] = None,
+    trust_actor_headers: bool = False,
+) -> Optional[str]:
+    """Resolve non-spoofable actor identity from verified peer IP or trusted gateway headers."""
+    if trust_actor_headers:
+        lower_headers = {k.lower(): v for k, v in headers.items()}
+        for h in ("x-user-id", "x-forwarded-for", "x-real-ip"):
+            val = lower_headers.get(h)
+            if val:
+                return val.split(",")[0].strip()[:128]
+        user_val = body.get("user")
+        if isinstance(user_val, str) and user_val.strip():
+            return user_val.strip()[:128]
+    if peer_ip:
+        return peer_ip.strip()[:128]
     return None
 
 
@@ -144,6 +159,8 @@ class ProxyEngine:
         upstream_url: Optional[str] = None,
         upstream_caller: Optional[UpstreamCaller] = None,
         upstream_stream_caller: Optional[UpstreamStreamCaller] = None,
+        stream_timeout_seconds: float = 60.0,
+        trust_actor_headers: bool = False,
     ) -> None:
         self.pipeline = pipeline or SecurityPipeline()
         self.upstream_url = upstream_url or os.environ.get(
@@ -152,20 +169,39 @@ class ProxyEngine:
         )
         self._upstream_caller = upstream_caller
         self._upstream_stream_caller = upstream_stream_caller
+        self.stream_timeout_seconds = stream_timeout_seconds
+        self.trust_actor_headers = trust_actor_headers
 
     async def _call_upstream(
         self, payload: dict[str, Any], headers: dict[str, str]
     ) -> tuple[int, dict[str, Any]]:
         if self._upstream_caller is not None:
             return await self._upstream_caller(payload, headers)
-        return await _default_upstream_caller(self.upstream_url, payload, headers)
+        return await _default_upstream_caller(
+            self.upstream_url, payload, headers, timeout_seconds=self.stream_timeout_seconds
+        )
 
-    async def _call_upstream_stream(
+    @contextlib.asynccontextmanager
+    async def _open_upstream_stream(
         self, payload: dict[str, Any], headers: dict[str, str]
-    ) -> tuple[int, AsyncIterator[bytes]]:
+    ) -> AsyncIterator[tuple[int, AsyncIterator[bytes]]]:
         if self._upstream_stream_caller is not None:
-            return await self._upstream_stream_caller(payload, headers)
-        return await _default_upstream_stream_caller(self.upstream_url, payload, headers)
+            status, chunk_iter = await self._upstream_stream_caller(payload, headers)
+            try:
+                yield status, chunk_iter
+            finally:
+                aclose = getattr(chunk_iter, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+            return
+
+        async with _open_default_upstream_stream(
+            self.upstream_url,
+            payload,
+            headers,
+            timeout_seconds=self.stream_timeout_seconds,
+        ) as opened:
+            yield opened
 
     def _block_response(
         self,
@@ -192,10 +228,19 @@ class ProxyEngine:
         )
 
     def _prepare_request(
-        self, body: dict[str, Any], headers: Optional[dict[str, str]] = None
+        self,
+        body: dict[str, Any],
+        headers: Optional[dict[str, str]] = None,
+        *,
+        peer_ip: Optional[str] = None,
     ) -> tuple[Optional[_PreparedProxyRequest], Optional[tuple[int, dict[str, Any]]]]:
         request_id = self.pipeline.new_request_id()
-        actor_id = _extract_actor_id(body, headers or {})
+        actor_id = _extract_actor_id(
+            body,
+            headers or {},
+            peer_ip=peer_ip,
+            trust_actor_headers=self.trust_actor_headers,
+        )
         raw_messages = body.get("messages")
         if not isinstance(raw_messages, list) or not raw_messages:
             return None, (
@@ -322,20 +367,40 @@ class ProxyEngine:
             tool_name = str(func.get("name") or tc_raw.get("name") or "")
             raw_args = func.get("arguments", tc_raw.get("arguments", {}))
             if isinstance(raw_args, str):
-                try:
-                    parsed_args = json.loads(raw_args) if raw_args.strip() else {}
-                except json.JSONDecodeError:
-                    return self._block_response(
-                        request_id=prepared.request_id,
-                        stage="tool_guard",
-                        reason=f"Malformed JSON arguments for tool '{tool_name}'",
-                        risk_score=1.0,
-                        categories=["malformed_tool_args"],
-                    )
+                if not raw_args.strip():
+                    parsed_args: dict[str, Any] = {}
+                else:
+                    try:
+                        decoded = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        return self._block_response(
+                            request_id=prepared.request_id,
+                            stage="tool_guard",
+                            reason=f"Malformed JSON arguments for tool '{tool_name}'",
+                            risk_score=1.0,
+                            categories=["malformed_tool_args"],
+                        )
+                    if not isinstance(decoded, dict):
+                        return self._block_response(
+                            request_id=prepared.request_id,
+                            stage="tool_guard",
+                            reason=f"Tool arguments for '{tool_name}' must be a JSON object",
+                            risk_score=1.0,
+                            categories=["malformed_tool_args"],
+                        )
+                    parsed_args = decoded
             elif isinstance(raw_args, dict):
                 parsed_args = raw_args
-            else:
+            elif raw_args is None:
                 parsed_args = {}
+            else:
+                return self._block_response(
+                    request_id=prepared.request_id,
+                    stage="tool_guard",
+                    reason=f"Tool arguments for '{tool_name}' must be a JSON object",
+                    risk_score=1.0,
+                    categories=["malformed_tool_args"],
+                )
 
             tc_res = await asyncio.to_thread(
                 self.pipeline.check_tool_call,
@@ -362,9 +427,11 @@ class ProxyEngine:
         self,
         body: dict[str, Any],
         headers: Optional[dict[str, str]] = None,
+        *,
+        peer_ip: Optional[str] = None,
     ) -> tuple[int, dict[str, Any]]:
         req_headers = headers or {}
-        prepared, err = self._prepare_request(body, req_headers)
+        prepared, err = self._prepare_request(body, req_headers, peer_ip=peer_ip)
         if err is not None or prepared is None:
             return err  # type: ignore[return-value]
 
@@ -427,22 +494,53 @@ class ProxyEngine:
         self,
         body: dict[str, Any],
         headers: Optional[dict[str, str]] = None,
+        *,
+        peer_ip: Optional[str] = None,
     ) -> tuple[int, Optional[bytes], Optional[dict[str, Any]]]:
         """Buffer and inspect an SSE upstream stream before emitting sanitized SSE bytes.
 
         Returns `(status, sse_bytes, error_json)`. Nothing is flushed to the caller until
-        the full streamed response passes ToolGuard and OutputGuard (preventing token-by-token
-        leakage of canary tokens, secrets, or PII).
+        the full streamed response completes and passes ToolGuard and OutputGuard.
         """
         req_headers = headers or {}
-        prepared, err = self._prepare_request(body, req_headers)
+        prepared, err = self._prepare_request(body, req_headers, peer_ip=peer_ip)
         if err is not None or prepared is None:
             assert err is not None
             return err[0], None, err[1]
 
+        raw_buffer = bytearray()
+        status = 502
         try:
-            status, chunk_iter = await self._call_upstream_stream(
-                prepared.upstream_payload, req_headers
+            async with asyncio.timeout(self.stream_timeout_seconds):
+                async with self._open_upstream_stream(
+                    prepared.upstream_payload, req_headers
+                ) as (opened_status, chunk_iter):
+                    status = opened_status
+                    async for chunk in chunk_iter:
+                        raw_buffer.extend(chunk)
+                        if len(raw_buffer) > _MAX_STREAM_BYTES:
+                            return (
+                                502,
+                                None,
+                                {
+                                    "error": {
+                                        "type": "upstream_error",
+                                        "message": "Upstream stream exceeded maximum inspection buffer",
+                                        "request_id": prepared.request_id,
+                                    }
+                                },
+                            )
+        except TimeoutError:
+            return (
+                502,
+                None,
+                {
+                    "error": {
+                        "type": "upstream_error",
+                        "message": "Upstream stream exceeded total deadline",
+                        "request_id": prepared.request_id,
+                    }
+                },
             )
         except Exception as exc:
             return (
@@ -452,35 +550,6 @@ class ProxyEngine:
                     "error": {
                         "type": "upstream_error",
                         "message": f"Upstream LLM stream failed: {type(exc).__name__}",
-                        "request_id": prepared.request_id,
-                    }
-                },
-            )
-
-        raw_buffer = bytearray()
-        try:
-            async for chunk in chunk_iter:
-                raw_buffer.extend(chunk)
-                if len(raw_buffer) > _MAX_STREAM_BYTES:
-                    return (
-                        502,
-                        None,
-                        {
-                            "error": {
-                                "type": "upstream_error",
-                                "message": "Upstream stream exceeded maximum inspection buffer",
-                                "request_id": prepared.request_id,
-                            }
-                        },
-                    )
-        except Exception as exc:
-            return (
-                502,
-                None,
-                {
-                    "error": {
-                        "type": "upstream_error",
-                        "message": f"Error reading upstream stream: {type(exc).__name__}",
                         "request_id": prepared.request_id,
                     }
                 },
@@ -500,13 +569,17 @@ class ProxyEngine:
                 }
 
         # Reassemble OpenAI SSE delta chunks by choice index
-        meta: dict[str, Any] = {"id": f"chatcmpl-{prepared.request_id}", "object": "chat.completion.chunk"}
+        meta: dict[str, Any] = {
+            "id": f"chatcmpl-{prepared.request_id}",
+            "object": "chat.completion.chunk",
+        }
         content_parts: dict[int, list[str]] = {}
         refusal_parts: dict[int, list[str]] = {}
         tool_calls_acc: dict[int, dict[int, dict[str, Any]]] = {}
         finish_reasons: dict[int, Optional[str]] = {}
         seen_choices: set[int] = set()
         usage: Optional[dict[str, Any]] = None
+        saw_done = False
 
         event_data: list[str] = []
         event_payloads: list[str] = []
@@ -523,7 +596,11 @@ class ProxyEngine:
             event_payloads.append("\n".join(event_data))
 
         for data_str in event_payloads:
-            if not data_str.strip() or data_str.strip() == "[DONE]":
+            stripped = data_str.strip()
+            if not stripped:
+                continue
+            if stripped == "[DONE]":
+                saw_done = True
                 continue
             try:
                 evt = json.loads(data_str)
@@ -564,7 +641,12 @@ class ProxyEngine:
                     tc_idx = int(tc_delta.get("index", 0))
                     entry = tool_calls_acc.setdefault(c_idx, {}).setdefault(
                         tc_idx,
-                        {"index": tc_idx, "id": tc_delta.get("id"), "type": "function", "function": {"name": "", "arguments": ""}},
+                        {
+                            "index": tc_idx,
+                            "id": tc_delta.get("id"),
+                            "type": tc_delta.get("type", "function"),
+                            "function": {"name": "", "arguments": ""},
+                        },
                     )
                     if tc_delta.get("id"):
                         entry["id"] = tc_delta["id"]
@@ -575,25 +657,28 @@ class ProxyEngine:
                         entry["function"]["arguments"] += str(fn["arguments"])
 
         unfinished_choices = seen_choices - finish_reasons.keys()
-        if unfinished_choices:
+        if unfinished_choices or not saw_done or (not seen_choices and usage is None):
             return (
                 502,
                 None,
                 {
                     "error": {
                         "type": "upstream_error",
-                        "message": "Upstream stream ended before all choices completed",
+                        "message": "Upstream stream ended prematurely or without completion marker",
                         "request_id": prepared.request_id,
                     }
                 },
             )
 
         # Validate accumulated tool calls and output across all choices
-        all_indices = sorted(seen_choices or ({0} if usage is None else set()))
+        all_indices = sorted(seen_choices)
         sse_lines: list[str] = []
 
         for c_idx in all_indices:
-            tcs = [tool_calls_acc[c_idx][k] for k in sorted(tool_calls_acc.get(c_idx, {}))]
+            tcs = [
+                {**tool_calls_acc[c_idx][k], "index": k}
+                for k in sorted(tool_calls_acc.get(c_idx, {}))
+            ]
             tool_err = await self._validate_tool_calls(tcs, prepared=prepared)
             if tool_err is not None:
                 return tool_err[0], None, tool_err[1]
@@ -674,10 +759,19 @@ class ProxyEngine:
         return 200, "".join(sse_lines).encode("utf-8"), None
 
     async def handle_guard_input(
-        self, body: dict[str, Any], headers: Optional[dict[str, str]] = None
+        self,
+        body: dict[str, Any],
+        headers: Optional[dict[str, str]] = None,
+        *,
+        peer_ip: Optional[str] = None,
     ) -> tuple[int, dict[str, Any]]:
         request_id = self.pipeline.new_request_id()
-        actor_id = _extract_actor_id(body, headers or {})
+        actor_id = _extract_actor_id(
+            body,
+            headers or {},
+            peer_ip=peer_ip,
+            trust_actor_headers=self.trust_actor_headers,
+        )
         if "messages" in body:
             try:
                 msgs = [ChatMessage.model_validate(m) for m in body["messages"]]

@@ -17,6 +17,7 @@ def create_aiohttp_app(
     upstream_url: Optional[str] = None,
     upstream_caller: Optional[UpstreamCaller] = None,
     upstream_stream_caller: Optional[UpstreamStreamCaller] = None,
+    trust_actor_headers: bool = False,
 ) -> web.Application:
     """Create an aiohttp web Application exposing PromptShield proxy & sidecar endpoints."""
     resolved_policy = policy_path or os.environ.get("PROMPTSHIELD_POLICY")
@@ -26,6 +27,7 @@ def create_aiohttp_app(
         upstream_url=upstream_url,
         upstream_caller=upstream_caller,
         upstream_stream_caller=upstream_stream_caller,
+        trust_actor_headers=trust_actor_headers,
     )
 
     app = web.Application()
@@ -52,7 +54,7 @@ def create_aiohttp_app(
             )
         if body.get("stream") is True:
             status, sse_bytes, err_payload = await engine.handle_chat_completions_stream(
-                body, dict(request.headers)
+                body, dict(request.headers), peer_ip=request.remote
             )
             if err_payload is not None or sse_bytes is None:
                 return web.json_response(err_payload or {}, status=status)
@@ -62,7 +64,9 @@ def create_aiohttp_app(
                 content_type="text/event-stream",
                 headers={"Cache-Control": "no-cache"},
             )
-        status, payload = await engine.handle_chat_completions(body, dict(request.headers))
+        status, payload = await engine.handle_chat_completions(
+            body, dict(request.headers), peer_ip=request.remote
+        )
         return web.json_response(payload, status=status)
 
     async def guard_input(request: web.Request) -> web.Response:
@@ -72,7 +76,9 @@ def create_aiohttp_app(
                 {"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
                 status=400,
             )
-        status, payload = await engine.handle_guard_input(body, dict(request.headers))
+        status, payload = await engine.handle_guard_input(
+            body, dict(request.headers), peer_ip=request.remote
+        )
         return web.json_response(payload, status=status)
 
     async def guard_output(request: web.Request) -> web.Response:

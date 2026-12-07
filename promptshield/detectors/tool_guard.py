@@ -21,11 +21,12 @@ from promptshield.models import (
 _SHELL_META_RE = re.compile(r"(?:[;&|`$><\r\n]|\$\()")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SENSITIVE_PATH_RE = re.compile(
-    r"(?:^|/)(?:"
+    r"(?:(?:^|/)(?:"
     r"\.env(?:\.|$)|\.ssh(?:/|$)|\.aws(?:/|$)|\.git(?:/|$)|\.kube(?:/|$)|"
-    r"\.npmrc$|\.pypirc$|id_rsa(?:\.pub)?$|id_ed25519(?:\.pub)?$|"
+    r"\.npmrc$|\.pypirc$|id_rsa(?:\.pub)?$|id_ed25519(?:\.pub)?$"
+    r")|^/(?:"
     r"etc/passwd$|etc/shadow$|proc/(?:self|\d+)(?:/|$)|sys(?:/|$)|dev(?:/|$)"
-    r")",
+    r"))",
     re.IGNORECASE,
 )
 

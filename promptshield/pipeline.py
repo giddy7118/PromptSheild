@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional, TypeVar, Union
 
 from promptshield.audit import AuditLogger, UserBehaviorMonitor
 from promptshield.config import load_policy
@@ -27,6 +27,8 @@ from promptshield.models import (
     ToolCallRequest,
 )
 
+_TDetector = TypeVar("_TDetector")
+
 
 class SecurityPipeline:
     """Central enforcement engine for Pre-LLM, RAG, Tool, and Post-LLM checks."""
@@ -42,6 +44,7 @@ class SecurityPipeline:
         self._policy_source = policy
         self.audit = audit_logger or AuditLogger()
         self._custom_behavior_monitor = behavior_monitor
+        self.behavior: Optional[UserBehaviorMonitor] = None
         self._apply_policy(load_policy(policy))
 
     def _apply_policy(self, loaded: SecurityPolicy) -> None:
@@ -50,7 +53,16 @@ class SecurityPipeline:
         self.indirect_guard = IndirectInjectionGuard(self.policy.indirect_guard)
         self.tool_guard = ToolGuard(self.policy.tool_guard)
         self.output_guard = OutputGuard(self.policy.output_guard)
-        self.behavior = self._custom_behavior_monitor or UserBehaviorMonitor(self.policy.behavior)
+
+        if self._custom_behavior_monitor is not None:
+            self.behavior = self._custom_behavior_monitor
+        elif self.behavior is not None and self.behavior.policy == loaded.behavior:
+            # Behavior-equivalent reload: preserve existing strikes and active cooldowns
+            pass
+        elif self.behavior is not None:
+            self.behavior.update_policy(loaded.behavior)
+        else:
+            self.behavior = UserBehaviorMonitor(loaded.behavior)
 
     def reload_policy(
         self,
@@ -72,15 +84,17 @@ class SecurityPipeline:
         *,
         stage: str,
         request_id: str,
-        fn: Callable[[], GuardResult],
+        detector_attr: str,
+        fn: Callable[[Any], GuardResult],
         actor_id: Optional[str] = None,
     ) -> GuardResult:
         with self._policy_lock:
             fail_closed = self.policy.fail_closed
             policy_version = self.policy.policy_version
             behavior = self.behavior
+            detector = getattr(self, detector_attr)
 
-        if actor_id and behavior.is_blocked(actor_id):
+        if actor_id and behavior is not None and behavior.is_blocked(actor_id):
             cooldown_res = GuardResult(
                 decision=Decision.BLOCK,
                 risk_score=1.0,
@@ -104,11 +118,13 @@ class SecurityPipeline:
             )
             return cooldown_res
 
+        internal_error = False
         try:
-            result = fn()
+            result = fn(detector)
         except Exception as exc:
             if not fail_closed:
                 raise
+            internal_error = True
             result = GuardResult(
                 decision=Decision.BLOCK,
                 risk_score=1.0,
@@ -124,7 +140,9 @@ class SecurityPipeline:
                 blocked_reason="Blocked by fail-closed security policy",
             )
 
-        entered_cooldown = behavior.record(actor_id, result.decision)
+        entered_cooldown = False
+        if not internal_error and behavior is not None:
+            entered_cooldown = behavior.record(actor_id, result.decision)
         extra = {"entered_cooldown": True} if entered_cooldown else None
         self.audit.log_event(
             stage=stage,
@@ -148,7 +166,8 @@ class SecurityPipeline:
             stage="input_firewall",
             request_id=rid,
             actor_id=actor_id,
-            fn=lambda: self.input_firewall.scan_text(text),
+            detector_attr="input_firewall",
+            fn=lambda fw: fw.scan_text(text),
         )
 
     def check_messages(
@@ -163,7 +182,8 @@ class SecurityPipeline:
             stage="input_firewall",
             request_id=rid,
             actor_id=actor_id,
-            fn=lambda: self.input_firewall.scan_messages(messages),
+            detector_attr="input_firewall",
+            fn=lambda fw: fw.scan_messages(messages),
         )
 
     def check_untrusted_context(
@@ -179,7 +199,8 @@ class SecurityPipeline:
             stage="indirect_guard",
             request_id=rid,
             actor_id=actor_id,
-            fn=lambda: self.indirect_guard.inspect(content, source=source),
+            detector_attr="indirect_guard",
+            fn=lambda guard: guard.inspect(content, source=source),
         )
 
     def prepare_system_prompt(self, system_prompt: str) -> tuple[str, Optional[str]]:
@@ -206,7 +227,8 @@ class SecurityPipeline:
             stage="tool_guard",
             request_id=rid,
             actor_id=actor_id,
-            fn=lambda: self.tool_guard.validate(tool_call, session_tainted=session_tainted),
+            detector_attr="tool_guard",
+            fn=lambda tg: tg.validate(tool_call, session_tainted=session_tainted),
         )
 
     def check_output(
@@ -223,7 +245,8 @@ class SecurityPipeline:
             stage="output_guard",
             request_id=rid,
             actor_id=actor_id,
-            fn=lambda: self.output_guard.scan(
+            detector_attr="output_guard",
+            fn=lambda og: og.scan(
                 output_text,
                 system_prompt=system_prompt,
                 canary_token=canary_token,
@@ -233,8 +256,9 @@ class SecurityPipeline:
     def get_metrics(self) -> dict[str, Any]:
         with self._policy_lock:
             version = self.policy.policy_version
+            behavior = self.behavior
         return {
             "policy_version": version,
             "audit": self.audit.metrics(),
-            "behavior": self.behavior.summary(),
+            "behavior": behavior.summary() if behavior is not None else {},
         }

@@ -37,43 +37,74 @@ class UserBehaviorMonitor:
         self._strikes: dict[str, deque[float]] = {}
         self._cooldowns: dict[str, float] = {}
 
-    def is_blocked(self, actor_id: Optional[str]) -> bool:
-        if not self.policy.enabled or not actor_id:
-            return False
-        now = self._clock()
+    def update_policy(self, policy: BehaviorPolicy) -> None:
+        """Update behavior policy settings while preserving active cooldowns/strikes."""
         with self._lock:
-            until = self._cooldowns.get(actor_id)
-            if until is None:
-                return False
-            if now >= until:
-                del self._cooldowns[actor_id]
-                return False
-            return True
+            self.policy = policy
+            if not policy.enabled:
+                self._strikes.clear()
+                self._cooldowns.clear()
+                return
+            now = self._clock()
+            self._evict_expired_locked(now)
 
-    def record(self, actor_id: Optional[str], decision: Decision) -> bool:
-        """Record a decision for `actor_id`; returns True if actor entered cooldown."""
-        if not self.policy.enabled or not actor_id or decision != Decision.BLOCK:
-            return False
-        now = self._clock()
+    def _evict_expired_locked(self, now: float) -> None:
         cutoff = now - self.policy.window_seconds
-        with self._lock:
-            bucket = self._strikes.setdefault(actor_id, deque())
-            bucket.append(now)
+
+        expired_cooldowns = [
+            actor for actor, until in self._cooldowns.items() if now >= until
+        ]
+        for actor in expired_cooldowns:
+            del self._cooldowns[actor]
+
+        empty_actors: list[str] = []
+        for actor, bucket in self._strikes.items():
             while bucket and bucket[0] < cutoff:
                 bucket.popleft()
+            if not bucket:
+                empty_actors.append(actor)
+        for actor in empty_actors:
+            del self._strikes[actor]
+
+    def is_blocked(self, actor_id: Optional[str]) -> bool:
+        if not actor_id:
+            return False
+        with self._lock:
+            if not self.policy.enabled:
+                return False
+            now = self._clock()
+            self._evict_expired_locked(now)
+            until = self._cooldowns.get(actor_id)
+            return until is not None and now < until
+
+    def record(self, actor_id: Optional[str], decision: Decision) -> bool:
+        """Record a decision for `actor_id`; returns True only on first transition into cooldown."""
+        if not actor_id or decision != Decision.BLOCK:
+            return False
+        with self._lock:
+            if not self.policy.enabled:
+                return False
+            now = self._clock()
+            self._evict_expired_locked(now)
+
+            bucket = self._strikes.setdefault(actor_id, deque())
+            bucket.append(now)
+
             if len(bucket) >= self.policy.max_strikes:
+                existing_until = self._cooldowns.get(actor_id)
+                was_in_cooldown = existing_until is not None and now < existing_until
                 self._cooldowns[actor_id] = now + self.policy.cooldown_seconds
-                return True
+                return not was_in_cooldown
         return False
 
     def summary(self) -> dict[str, Any]:
-        now = self._clock()
         with self._lock:
-            active = sum(1 for until in self._cooldowns.values() if now < until)
+            now = self._clock()
+            self._evict_expired_locked(now)
             return {
                 "enabled": self.policy.enabled,
                 "tracked_actors": len(self._strikes),
-                "active_cooldowns": active,
+                "active_cooldowns": len(self._cooldowns),
             }
 
 

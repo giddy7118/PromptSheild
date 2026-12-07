@@ -8,6 +8,18 @@ from typing import Any, Optional
 from promptshield.pipeline import SecurityPipeline
 from promptshield.proxy.core import ProxyEngine, UpstreamCaller, UpstreamStreamCaller
 
+try:
+    from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse, Response
+
+    _FASTAPI_IMPORT_ERROR: Optional[ImportError] = None
+except ImportError as exc:
+    FastAPI = Any  # type: ignore[assignment,misc]
+    Request = Any  # type: ignore[assignment,misc]
+    JSONResponse = Any  # type: ignore[assignment,misc]
+    Response = Any  # type: ignore[assignment,misc]
+    _FASTAPI_IMPORT_ERROR = exc
+
 
 def create_fastapi_app(
     policy_path: Optional[str] = None,
@@ -15,16 +27,14 @@ def create_fastapi_app(
     upstream_url: Optional[str] = None,
     upstream_caller: Optional[UpstreamCaller] = None,
     upstream_stream_caller: Optional[UpstreamStreamCaller] = None,
+    trust_actor_headers: bool = False,
 ) -> Any:
     """Create a FastAPI application exposing PromptShield proxy & sidecar endpoints."""
-    try:
-        from fastapi import FastAPI, Request
-        from fastapi.responses import JSONResponse, Response
-    except ImportError as exc:
+    if _FASTAPI_IMPORT_ERROR is not None:
         raise ImportError(
             "FastAPI dependencies are not installed. Install them with: "
             "pip install -e '.[server]' (or use promptshield.proxy.aiohttp_app)."
-        ) from exc
+        ) from _FASTAPI_IMPORT_ERROR
 
     resolved_policy = policy_path or os.environ.get("PROMPTSHIELD_POLICY")
     pipeline = SecurityPipeline(resolved_policy)
@@ -33,6 +43,7 @@ def create_fastapi_app(
         upstream_url=upstream_url,
         upstream_caller=upstream_caller,
         upstream_stream_caller=upstream_stream_caller,
+        trust_actor_headers=trust_actor_headers,
     )
 
     app = FastAPI(title="PromptShield LLM Security Gateway", version="0.1.0")
@@ -43,6 +54,9 @@ def create_fastapi_app(
         except Exception:
             return None
         return data if isinstance(data, dict) else None
+
+    def _peer_ip(request: Request) -> Optional[str]:
+        return request.client.host if request.client else None
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -62,7 +76,7 @@ def create_fastapi_app(
             )
         if body.get("stream") is True:
             status, sse_bytes, err_payload = await engine.handle_chat_completions_stream(
-                body, dict(request.headers)
+                body, dict(request.headers), peer_ip=_peer_ip(request)
             )
             if err_payload is not None or sse_bytes is None:
                 return JSONResponse(status_code=status, content=err_payload or {})
@@ -72,7 +86,9 @@ def create_fastapi_app(
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache"},
             )
-        status, payload = await engine.handle_chat_completions(body, dict(request.headers))
+        status, payload = await engine.handle_chat_completions(
+            body, dict(request.headers), peer_ip=_peer_ip(request)
+        )
         return JSONResponse(status_code=status, content=payload)
 
     @app.post("/v1/guard/input")
@@ -83,7 +99,9 @@ def create_fastapi_app(
                 status_code=400,
                 content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
             )
-        status, payload = await engine.handle_guard_input(body, dict(request.headers))
+        status, payload = await engine.handle_guard_input(
+            body, dict(request.headers), peer_ip=_peer_ip(request)
+        )
         return JSONResponse(status_code=status, content=payload)
 
     @app.post("/v1/guard/output")
@@ -104,7 +122,7 @@ def create_fastapi_app(
             return JSONResponse(
                 status_code=400,
                 content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
-                )
+            )
         status, payload = await engine.handle_guard_tool(body)
         return JSONResponse(status_code=status, content=payload)
 

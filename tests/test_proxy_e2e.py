@@ -203,6 +203,26 @@ class TestProxyE2E(AioHTTPTestCase):
 
             return 200, _multiline_stream()
 
+        if "STREAM_MULTI_TOOL" in last_user:
+            chunks = [
+                {
+                    "id": "c4",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 1, "id": "tc1", "function": {"name": "search_docs", "arguments": '{"query": "tls"}'}},
+                                    {"index": 0, "id": "tc0", "function": {"name": "fetch_webpage", "arguments": '{"url": "https://example.com"}'}},
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                }
+            ]
+            return 200, _emit(chunks)
+
         chunks = [
             {"id": "c3", "choices": [{"index": 0, "delta": {"content": "Hello "}}]},
             {"id": "c3", "choices": [{"index": 0, "delta": {"content": "bob@example.org"}, "finish_reason": "stop"}]},
@@ -368,6 +388,24 @@ class TestProxyE2E(AioHTTPTestCase):
         self.assertEqual(resp.status, 403)
         data = await resp.json()
         self.assertEqual(data["error"]["stage"], "tool_guard")
+
+    async def test_stream_preserves_tool_call_indices(self) -> None:
+        resp = await self.client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "STREAM_MULTI_TOOL"}],
+            },
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.text()
+        data_lines = [
+            line[6:] for line in body.splitlines() if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+        evt = json.loads(data_lines[0])
+        tool_calls = evt["choices"][0]["delta"]["tool_calls"]
+        self.assertEqual([tc["index"] for tc in tool_calls], [0, 1])
 
     async def test_stream_preserves_refusal_and_usage_event(self) -> None:
         resp = await self.client.post(
